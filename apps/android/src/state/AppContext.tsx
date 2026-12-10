@@ -1,4 +1,5 @@
-import React, { createContext, useContext, useEffect, useReducer, useCallback, useState } from 'react';
+import React, { createContext, useContext, useEffect, useReducer, useCallback, useRef } from 'react';
+import { AppState as RNAppState, type AppStateStatus } from 'react-native';
 import { getCredentials, clearCredentials, saveCredentials } from '../services/storage/secureStore';
 import { fetchTransfers, checkServerHealth } from '../services/api/client';
 import { socketService, type SocketStatus } from '../services/sockets/socket.service';
@@ -136,6 +137,7 @@ const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, dispatch] = useReducer(appReducer, initialState);
+  const appStateRef = useRef<AppStateStatus>((RNAppState.currentState || 'active') as AppStateStatus);
 
   const checkConnection = useCallback(async (): Promise<boolean> => {
     if (!state.credentials?.serverUrl) return false;
@@ -316,25 +318,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, []);
 
-  // Periodically refresh transfers and check connection health
+  // Socket-aware & foreground-only transfer sync (saves battery and Wi-Fi traffic)
   useEffect(() => {
-    if (state.isPaired) {
-      refreshTransfers();
-      checkConnection();
-      const interval = setInterval(() => {
+    if (!state.isPaired) return;
+
+    const syncIfActive = () => {
+      if (appStateRef.current === 'active') {
         refreshTransfers();
         checkConnection();
-      }, 5000);
-      return () => clearInterval(interval);
-    }
-  }, [state.isPaired, refreshTransfers, checkConnection]);
+      }
+    };
 
-  // Periodic peer scan
+    syncIfActive();
+    const intervalMs = state.socketStatus === 'connected' ? 30_000 : 8_000;
+    const interval = setInterval(syncIfActive, intervalMs);
+    return () => clearInterval(interval);
+  }, [state.isPaired, state.socketStatus, refreshTransfers, checkConnection]);
+
+  // Foreground-only peer discovery scan + instant sync when returning from background
   useEffect(() => {
     scanNearbyPeers();
-    const interval = setInterval(scanNearbyPeers, 15000);
-    return () => clearInterval(interval);
-  }, [scanNearbyPeers]);
+    const peerInterval = setInterval(() => {
+      if (appStateRef.current === 'active') {
+        scanNearbyPeers();
+      }
+    }, 45_000);
+
+    const sub = RNAppState.addEventListener('change', (nextState) => {
+      const wasBackground = appStateRef.current !== 'active';
+      appStateRef.current = nextState;
+      if (wasBackground && nextState === 'active') {
+        scanNearbyPeers();
+        if (state.isPaired) {
+          refreshTransfers();
+          checkConnection();
+        }
+      }
+    });
+
+    return () => {
+      clearInterval(peerInterval);
+      sub.remove();
+    };
+  }, [scanNearbyPeers, refreshTransfers, checkConnection, state.isPaired]);
 
   return (
     <AppContext.Provider

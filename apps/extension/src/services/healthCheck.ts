@@ -1,4 +1,6 @@
 const BASE_URL = 'http://localhost:4545';
+const HEALTH_TIMEOUT_MS = 1500;
+const METADATA_TIMEOUT_MS = 2000;
 
 export interface DeviceInfo {
   id: string;
@@ -17,66 +19,52 @@ export interface HealthResult {
   error?: string | undefined;
 }
 
+async function fetchWithTimeout(url: string, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 export async function checkHealth(): Promise<HealthResult> {
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
-
-    // Try /api/health first, then /health
-    let healthRes: Response | null = null;
-    try {
-      healthRes = await fetch(`${BASE_URL}/api/health`, {
-        signal: controller.signal,
-        cache: 'no-store',
-      });
-    } catch {
-      healthRes = await fetch(`${BASE_URL}/health`, {
-        signal: controller.signal,
-        cache: 'no-store',
-      });
-    }
-
-    clearTimeout(timeoutId);
+    const healthRes = await fetchWithTimeout(`${BASE_URL}/api/health`, HEALTH_TIMEOUT_MS);
 
     if (!healthRes.ok) {
       return { ok: false, error: `HTTP ${healthRes.status}` };
     }
 
-    // Try to get server info
-    let networkAddress: string | undefined;
-    let version = '1.0.0';
-    let storageDir: string | undefined;
+    // Fetch metadata and devices concurrently instead of sequentially
+    const [infoOutcome, devOutcome] = await Promise.allSettled([
+      fetchWithTimeout(`${BASE_URL}/api/server/info`, METADATA_TIMEOUT_MS).then((r) =>
+        r.ok ? r.json() : null
+      ),
+      fetchWithTimeout(`${BASE_URL}/api/devices`, METADATA_TIMEOUT_MS).then((r) =>
+        r.ok ? r.json() : null
+      ),
+    ]);
 
-    try {
-      const infoRes = await fetch(`${BASE_URL}/api/server/info`);
-      if (infoRes.ok) {
-        const infoData = await infoRes.json();
-        networkAddress = infoData.data?.networkAddress;
-        version = infoData.data?.version ?? version;
-        storageDir = infoData.data?.storageDir;
-      }
-    } catch {
-      // Non-critical
-    }
+    const infoData = infoOutcome.status === 'fulfilled' ? infoOutcome.value : null;
+    const devData = devOutcome.status === 'fulfilled' ? devOutcome.value : null;
 
-    // Try to get paired devices
-    let devices: DeviceInfo[] = [];
-    try {
-      const devRes = await fetch(`${BASE_URL}/api/devices`);
-      if (devRes.ok) {
-        const devData = await devRes.json();
-        if (Array.isArray(devData.data)) {
-          devices = devData.data.map((d: any) => ({
-            id: d.id,
-            name: d.name,
-            platform: d.platform,
-            status: d.status ?? 'offline',
-          }));
-        }
-      }
-    } catch {
-      // Non-critical
-    }
+    const networkAddress: string | undefined = infoData?.data?.networkAddress;
+    const version: string = infoData?.data?.version ?? '1.0.0';
+    const storageDir: string | undefined = infoData?.data?.storageDir;
+
+    const devices: DeviceInfo[] = Array.isArray(devData?.data)
+      ? devData.data.map((d: any) => ({
+          id: d.id,
+          name: d.name,
+          platform: d.platform,
+          status: d.status ?? 'offline',
+        }))
+      : [];
 
     return {
       ok: true,

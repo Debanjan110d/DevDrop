@@ -44,6 +44,8 @@ apps/android/.expo/
 .expo/
 *.apk.idsig
 *.aab
+*.crx
+*.pem
 
 # Local Development SDKs & Tools (Preserve tools/native-host)
 tools/android-sdk/

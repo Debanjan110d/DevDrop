@@ -4,7 +4,8 @@ import { getServerStatus } from '../services/api';
 import { useServerStore } from '../stores/serverStore';
 import type { ServerStatus } from '../types';
 
-const POLL_INTERVAL = 5_000; // 5 seconds
+const CONNECTED_POLL_INTERVAL = 15_000;
+const DISCONNECTED_POLL_INTERVAL = 5_000;
 
 export function useServerStatus() {
   const setStatus = useServerStore((s) => s.setStatus);
@@ -17,8 +18,8 @@ export function useServerStatus() {
   const { data, isLoading, isError, error } = useQuery<ServerStatus>({
     queryKey: ['serverStatus'],
     queryFn: getServerStatus,
-    refetchInterval: POLL_INTERVAL,
-    retry: 3,
+    refetchInterval: isConnected ? CONNECTED_POLL_INTERVAL : DISCONNECTED_POLL_INTERVAL,
+    retry: 2,
   });
 
   const prevConnected = useRef<boolean | null>(null);

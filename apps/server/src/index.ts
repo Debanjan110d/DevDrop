@@ -25,12 +25,16 @@ async function startServer(): Promise<void> {
     // 2. Initialize SQLite database and run migrations
     initDatabase();
 
-    // 3. Create Express app and HTTP server
+    // 3. Create Express app and HTTP server tuned for multi-GB local transfers
     const app = createApp();
     const server = http.createServer(app);
+    server.requestTimeout = 0;
+    server.keepAliveTimeout = 60_000;
+    server.headersTimeout = 65_000;
 
-    // 4. Initialize Socket.IO
+    // 4. Initialize Socket.IO (disable per-message compression on local LAN for lower CPU)
     ioInstance = new SocketIOServer(server, {
+      perMessageDeflate: false,
       cors: {
         origin: '*',
         methods: ['GET', 'POST'],

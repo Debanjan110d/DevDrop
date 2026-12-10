@@ -16,6 +16,7 @@ const __dirname = path.dirname(__filename);
 
 export function createApp(): express.Application {
   const app = express();
+  app.disable('x-powered-by');
 
   // Basic security headers, permissive enough for local network PWA
   app.use(
@@ -37,9 +38,16 @@ export function createApp(): express.Application {
   app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-  // Request logger
+  // Lightweight request logger (skip noisy health/status polls and static asset fetches)
   app.use((req, _res, next) => {
-    logger.info(`${req.method} ${req.url}`);
+    if (
+      req.url !== '/health' &&
+      req.url !== '/api/health' &&
+      req.url !== '/api/server/status' &&
+      !req.url.startsWith('/assets/')
+    ) {
+      logger.info(`${req.method} ${req.url}`);
+    }
     next();
   });
 
@@ -50,10 +58,23 @@ export function createApp(): express.Application {
   app.use('/api', devicesRoutes);
   app.use('/api', transfersRoutes);
 
-  // Serve static web dashboard if built
+  // Serve static web dashboard if built (long cache for hashed assets, revalidated HTML)
   const webDistPath = path.resolve(__dirname, '../../web/dist');
   if (fs.existsSync(webDistPath)) {
-    app.use(express.static(webDistPath));
+    app.use(
+      express.static(webDistPath, {
+        etag: true,
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
+          } else if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+          }
+        },
+      })
+    );
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api') || req.path.startsWith('/socket.io')) {
         return next();

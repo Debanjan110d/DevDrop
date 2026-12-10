@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import os from 'os';
 import { sendSuccess, sendError } from '../../utils/response.js';
 import { config, updateStorageDir } from '../../config/index.js';
 import { initStorage } from '../../storage/index.js';
@@ -7,7 +8,12 @@ import { db } from '../../database/index.js';
 import { logger } from '../../utils/logger.js';
 
 export async function getHealth(_req: Request, res: Response): Promise<void> {
-  sendSuccess(res, { status: 'ok', timestamp: Date.now() });
+  sendSuccess(res, {
+    status: 'ok',
+    nodeType: 'pc',
+    deviceName: os.hostname() || 'DevDrop PC',
+    timestamp: Date.now(),
+  });
 }
 
 export async function updateStorageDirHandler(req: Request, res: Response): Promise<void> {
@@ -40,15 +46,11 @@ export async function getServerInfo(_req: Request, res: Response): Promise<void>
 }
 
 export async function getServerStatus(_req: Request, res: Response): Promise<void> {
-  const allTransfers = db.transfers.findMany();
-  const activeTransfers = allTransfers.filter((t) => t.status === 'uploading' || t.status === 'downloading');
-  const allDevices = db.devices.findMany();
-
   sendSuccess(res, {
     status: 'running',
     uptime: process.uptime(),
-    activeTransfers: activeTransfers.length,
-    totalDevices: allDevices.length,
+    activeTransfers: db.transfers.countActive(),
+    totalDevices: db.devices.countAll(),
     timestamp: Date.now(),
   });
 }

@@ -15,6 +15,7 @@
   "scripts": {
     "devdrop:start": "node apps/server/dist/index.js",
     "devdrop:stop": "powershell -Command \"$c = Get-NetTCPConnection -LocalPort 4545 -ErrorAction SilentlyContinue | Where-Object { $_.OwningProcess -gt 0 }; if ($c) { Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue; Write-Host '✓ DevDrop server stopped.' } else { Write-Host 'DevDrop server is not running.' }\"",
+    "extension:install": "powershell -ExecutionPolicy Bypass -File tools/install-extension.ps1",
     "dev": "npm run dev --workspaces --if-present",
     "build": "npm run build --workspaces --if-present",
     "lint": "npm run lint --workspaces --if-present",

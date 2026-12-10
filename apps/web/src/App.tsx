@@ -1,18 +1,29 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { Sidebar } from './components/layout/Sidebar';
 import { MobileNav } from './components/layout/MobileNav';
 import { Header } from './components/layout/Header';
-import { LandingPage } from './pages/LandingPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { SendPage } from './pages/SendPage';
-import { ReceivePage } from './pages/ReceivePage';
-import { TextPage } from './pages/TextPage';
-import { DevicesPage } from './pages/DevicesPage';
-import { TransfersPage } from './pages/TransfersPage';
-import { SettingsPage } from './pages/SettingsPage';
+import { Spinner } from './components/ui/Spinner';
 import { getSocket } from './services/socket';
 import { Copy, Check, X, MessageSquare } from 'lucide-react';
+
+// Route-level code splitting keeps LandingPage and each workspace route lean
+const LandingPage = lazy(() => import('./pages/LandingPage').then((m) => ({ default: m.LandingPage })));
+const DashboardPage = lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
+const SendPage = lazy(() => import('./pages/SendPage').then((m) => ({ default: m.SendPage })));
+const ReceivePage = lazy(() => import('./pages/ReceivePage').then((m) => ({ default: m.ReceivePage })));
+const TextPage = lazy(() => import('./pages/TextPage').then((m) => ({ default: m.TextPage })));
+const DevicesPage = lazy(() => import('./pages/DevicesPage').then((m) => ({ default: m.DevicesPage })));
+const TransfersPage = lazy(() => import('./pages/TransfersPage').then((m) => ({ default: m.TransfersPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+
+function PageLoader() {
+  return (
+    <div className="flex items-center justify-center min-h-[260px]">
+      <Spinner />
+    </div>
+  );
+}
 
 function AppShell() {
   const location = useLocation();
@@ -55,7 +66,11 @@ function AppShell() {
 
   // If at root path "/", show the standalone Product Landing Page (great for Vercel & portfolio)
   if (location.pathname === '/') {
-    return <LandingPage />;
+    return (
+      <Suspense fallback={<div className="min-h-screen bg-slate-950" />}>
+        <LandingPage />
+      </Suspense>
+    );
   }
 
   return (
@@ -110,16 +125,18 @@ function AppShell() {
       <div className="flex flex-col flex-1 min-w-0 overflow-hidden">
         <Header />
         <main className="flex-1 overflow-y-auto p-4 md:p-6 pb-20 md:pb-6">
-          <Routes>
-            <Route path="/dashboard" element={<DashboardPage />} />
-            <Route path="/send" element={<SendPage />} />
-            <Route path="/receive" element={<ReceivePage />} />
-            <Route path="/text" element={<TextPage />} />
-            <Route path="/devices" element={<DevicesPage />} />
-            <Route path="/transfers" element={<TransfersPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
-            <Route path="*" element={<Navigate to="/dashboard" replace />} />
-          </Routes>
+          <Suspense fallback={<PageLoader />}>
+            <Routes>
+              <Route path="/dashboard" element={<DashboardPage />} />
+              <Route path="/send" element={<SendPage />} />
+              <Route path="/receive" element={<ReceivePage />} />
+              <Route path="/text" element={<TextPage />} />
+              <Route path="/devices" element={<DevicesPage />} />
+              <Route path="/transfers" element={<TransfersPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="*" element={<Navigate to="/dashboard" replace />} />
+            </Routes>
+          </Suspense>
         </main>
       </div>
 

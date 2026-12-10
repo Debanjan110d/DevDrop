@@ -4,8 +4,11 @@ import { checkHealth } from '../services/healthCheck';
 
 declare const self: ServiceWorkerGlobalScope;
 
-const HEALTH_CHECK_INTERVAL_MS = 30_000; // 30 seconds
+const HEALTH_CHECK_INTERVAL_MINUTES = 0.5; // 30 seconds
 const ALARM_NAME = 'devdrop-health-check';
+
+let isChecking = false;
+let lastBadgeKey = '';
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
@@ -17,6 +20,18 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
   scheduleAlarm();
   setupContextMenus();
+  runHealthCheck();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  scheduleAlarm();
+  runHealthCheck();
+});
+
+chrome.runtime.onInstalled.addListener(() => {
+  scheduleAlarm();
+  setupContextMenus();
+  runHealthCheck();
 });
 
 // ── Context Menus ────────────────────────────────────────────────────────────
@@ -55,7 +70,7 @@ chrome.contextMenus.onClicked.addListener((info) => {
 
 function scheduleAlarm() {
   chrome.alarms.create(ALARM_NAME, {
-    periodInMinutes: HEALTH_CHECK_INTERVAL_MS / 60_000,
+    periodInMinutes: HEALTH_CHECK_INTERVAL_MINUTES,
   });
 }
 
@@ -68,24 +83,37 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // ── Health check ─────────────────────────────────────────────────────────────
 
 async function runHealthCheck() {
-  const result = await checkHealth();
-  await chrome.storage.local.set({
-    devdrop_status: result.ok ? 'online' : 'offline',
-    devdrop_address: result.address ?? null,
-    devdrop_network_address: result.networkAddress ?? null,
-    devdrop_last_check: Date.now(),
-  });
+  if (isChecking) return;
+  isChecking = true;
 
-  // Update badge
-  if (result.ok) {
-    const onlineCount = result.devices?.filter((d) => d.status === 'online').length ?? 0;
-    chrome.action.setBadgeText({ text: onlineCount > 0 ? String(onlineCount) : '' });
-    chrome.action.setBadgeBackgroundColor({ color: '#10b981' });
-    chrome.action.setTitle({ title: `DevDrop: Online (${onlineCount} device active)` });
-  } else {
-    chrome.action.setBadgeText({ text: '!' });
-    chrome.action.setBadgeBackgroundColor({ color: '#ef4444' });
-    chrome.action.setTitle({ title: 'DevDrop: Server Offline' });
+  try {
+    const result = await checkHealth();
+    await chrome.storage.local.set({
+      devdrop_status: result.ok ? 'online' : 'offline',
+      devdrop_address: result.address ?? null,
+      devdrop_network_address: result.networkAddress ?? null,
+      devdrop_last_check: Date.now(),
+    });
+
+    const onlineCount = result.ok
+      ? result.devices?.filter((d) => d.status === 'online').length ?? 0
+      : -1;
+
+    const nextKey = result.ok ? `online:${onlineCount}` : 'offline';
+    if (nextKey === lastBadgeKey) return;
+    lastBadgeKey = nextKey;
+
+    if (result.ok) {
+      chrome.action.setBadgeText({ text: onlineCount > 0 ? String(onlineCount) : '' });
+      chrome.action.setBadgeBackgroundColor({ color: '#10b981' });
+      chrome.action.setTitle({ title: `DevDrop: Online (${onlineCount} device active)` });
+    } else {
+      chrome.action.setBadgeText({ text: '!' });
+      chrome.action.setBadgeBackgroundColor({ color: '#ef4444' });
+      chrome.action.setTitle({ title: 'DevDrop: Server Offline' });
+    }
+  } finally {
+    isChecking = false;
   }
 }
 
@@ -98,5 +126,3 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   return false;
 });
-
-export {};

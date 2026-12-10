@@ -4,9 +4,10 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import mime from 'mime-types';
+import { pipeline } from 'stream';
 import { sendSuccess, sendError } from '../../utils/response.js';
 import { createTransfer, getTransfer, updateTransfer, listTransfers, cancelTransfer } from '../../services/transfer.service.js';
-import { finalizeUpload, streamFileToResponse, cleanupTempFile } from '../../services/storage.service.js';
+import { finalizeUpload, streamFileToResponse, cleanupTempFile, STREAM_HIGH_WATER_MARK } from '../../services/storage.service.js';
 import { getTempFilePath } from '../../storage/index.js';
 import { sanitizeFilename, resolveUniqueFilePath } from '../../utils/filename.js';
 import { AuthRequest } from '../middleware/auth.js';
@@ -142,21 +143,20 @@ export async function uploadTransferHandler(req: AuthRequest, res: Response, nex
     await updateTransfer(transfer.id, { status: 'uploading' });
 
     const tempPath = getTempFilePath(transfer.id);
-    const writeStream = fs.createWriteStream(tempPath);
+    fs.mkdirSync(path.dirname(tempPath), { recursive: true });
+    const writeStream = fs.createWriteStream(tempPath, { highWaterMark: STREAM_HIGH_WATER_MARK });
 
-    req.on('error', async (err) => {
-      logger.error('Upload stream error:', err);
-      writeStream.destroy();
-      cleanupTempFile(transfer.id);
-      await updateTransfer(transfer.id, { status: 'failed' }).catch(() => {});
-    });
+    pipeline(req, writeStream, async (err) => {
+      if (err) {
+        logger.error('Upload stream pipeline failed:', err);
+        cleanupTempFile(transfer.id);
+        await updateTransfer(transfer.id, { status: 'failed' }).catch(() => {});
+        if (!res.headersSent) {
+          next(err);
+        }
+        return;
+      }
 
-    writeStream.on('error', async (err) => {
-      logger.error('Write stream error:', err);
-      await updateTransfer(transfer.id, { status: 'failed' }).catch(() => {});
-    });
-
-    writeStream.on('finish', async () => {
       try {
         const { finalPath, bytesWritten } = await finalizeUpload(
           transfer.id,
@@ -177,13 +177,14 @@ export async function uploadTransferHandler(req: AuthRequest, res: Response, nex
         }
 
         sendSuccess(res, { transferId: transfer.id, bytesWritten, storagePath: finalPath });
-      } catch (err) {
+      } catch (finErr) {
+        cleanupTempFile(transfer.id);
         await updateTransfer(transfer.id, { status: 'failed' }).catch(() => {});
-        next(err);
+        if (!res.headersSent) {
+          next(finErr);
+        }
       }
     });
-
-    req.pipe(writeStream);
   } catch (err) {
     next(err);
   }
@@ -384,26 +385,35 @@ export async function directFileDropHandler(req: any, res: Response, next: NextF
     const fullPath = resolveUniqueFilePath(fullDir, safeName);
     const fileName = path.basename(fullPath);
 
-    const writeStream = fs.createWriteStream(fullPath);
+    const writeStream = fs.createWriteStream(fullPath, { highWaterMark: STREAM_HIGH_WATER_MARK });
 
-    req.pipe(writeStream);
+    pipeline(req, writeStream, (err) => {
+      if (err) {
+        try {
+          fs.unlinkSync(fullPath);
+        } catch {}
+        if (!res.headersSent) {
+          next(err);
+        }
+        return;
+      }
 
-    writeStream.on('finish', () => {
-      const stats = fs.statSync(fullPath);
+      const fileSize = writeStream.bytesWritten;
       const id = crypto.randomUUID();
-      const mimeType = (req.headers['content-type'] as string) || mime.lookup(fileName) || 'application/octet-stream';
+      const mimeType =
+        (req.headers['content-type'] as string) || mime.lookup(fileName) || 'application/octet-stream';
 
       const transfer = {
         id,
         fileName,
         mimeType,
-        fileSize: stats.size,
+        fileSize,
         direction: 'mobile-to-pc' as const,
         sourceDeviceId: 'peer-lan',
         destinationDeviceId: 'pc-host',
         status: 'completed',
         storagePath: fullPath,
-        bytesTransferred: stats.size,
+        bytesTransferred: fileSize,
         createdAt: Date.now(),
         completedAt: Date.now(),
       };
@@ -417,44 +427,42 @@ export async function directFileDropHandler(req: any, res: Response, next: NextF
 
       sendSuccess(res, { success: true, fileName, transfer }, 200);
     });
-
-    writeStream.on('error', (err) => {
-      try { fs.unlinkSync(fullPath); } catch {}
-      next(err);
-    });
   } catch (err) {
     next(err);
   }
 }
 
-export async function listTextHandler(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+export async function listTextHandler(_req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const all = db.transfers.findMany();
-    const textTransfers = all
-      .filter((t) => t.mimeType === 'text/plain' && t.storagePath && fs.existsSync(t.storagePath))
-      .sort((a, b) => b.createdAt - a.createdAt)
-      .slice(0, 30);
+    const textTransfers = db.transfers.findRecentText(30);
+    const deviceNames = new Map(db.devices.findMany().map((d) => [d.id, d.name]));
 
-    const results = textTransfers.map((t) => {
-      let content = '';
-      try {
-        content = fs.readFileSync(t.storagePath!, 'utf8');
-      } catch {
-        content = '';
-      }
-      const isPc = t.sourceDeviceId === 'pc-host';
-      const senderName = isPc ? 'Host PC' : (db.devices.findFirst({ id: t.sourceDeviceId })?.name || 'Phone');
+    const results = (
+      await Promise.all(
+        textTransfers.map(async (t) => {
+          if (!t.storagePath) return null;
+          let content: string;
+          try {
+            content = await fs.promises.readFile(t.storagePath, 'utf8');
+          } catch {
+            return null;
+          }
 
-      return {
-        id: t.id,
-        text: content,
-        fileName: t.fileName,
-        senderId: t.sourceDeviceId,
-        senderName,
-        direction: t.direction,
-        createdAt: t.createdAt,
-      };
-    });
+          const isPc = t.sourceDeviceId === 'pc-host';
+          const senderName = isPc ? 'Host PC' : deviceNames.get(t.sourceDeviceId) || 'Phone';
+
+          return {
+            id: t.id,
+            text: content,
+            fileName: t.fileName,
+            senderId: t.sourceDeviceId,
+            senderName,
+            direction: t.direction,
+            createdAt: t.createdAt,
+          };
+        })
+      )
+    ).filter((item): item is NonNullable<typeof item> => item !== null);
 
     sendSuccess(res, results);
   } catch (err) {

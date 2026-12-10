@@ -15,10 +15,30 @@ const styles: Record<string, React.CSSProperties> = {
   header: {
     display: 'flex',
     alignItems: 'center',
+    justifyContent: 'space-between',
     gap: '10px',
     padding: '12px 16px',
     borderBottom: '1px solid #1e293b',
     backgroundColor: '#1e293b',
+  },
+  headerBrand: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: '10px',
+  },
+  reloadButton: {
+    width: '26px',
+    height: '26px',
+    borderRadius: '6px',
+    border: '1px solid #334155',
+    backgroundColor: '#0f172a',
+    color: '#94a3b8',
+    fontSize: '13px',
+    cursor: 'pointer',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    transition: 'color 0.15s, border-color 0.15s',
   },
   logo: {
     width: '24px',
@@ -127,11 +147,28 @@ export default function Popup() {
       `}</style>
 
       <header style={styles.header}>
-        <img src="/icon48.png" style={styles.logo} alt="DevDrop" />
-        <div style={styles.headerText}>
-          <span style={styles.appName}>DevDrop</span>
-          <span style={styles.tagline}>Local Network Sharing</span>
+        <div style={styles.headerBrand}>
+          <img src="/icon48.png" style={styles.logo} alt="DevDrop" />
+          <div style={styles.headerText}>
+            <span style={styles.appName}>DevDrop</span>
+            <span style={styles.tagline}>Local Network Sharing</span>
+          </div>
         </div>
+        <button
+          type="button"
+          title="Reload Extension"
+          aria-label="Reload Extension"
+          style={styles.reloadButton}
+          onClick={() => {
+            if (typeof chrome !== 'undefined' && chrome.runtime?.reload) {
+              chrome.runtime.reload();
+            } else {
+              window.location.reload();
+            }
+          }}
+        >
+          ↻
+        </button>
       </header>
 
       <div style={styles.body}>

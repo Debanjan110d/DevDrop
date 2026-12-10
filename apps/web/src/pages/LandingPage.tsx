@@ -925,9 +925,9 @@ while (isRunning) {
                 </p>
               </div>
               <div className="text-xs text-slate-400 space-y-1 pt-1 font-mono">
-                <div>Format: Unpacked ZIP bundle</div>
+                <div>Format: Permanent unpacked ZIP bundle</div>
                 <div>Browser: Chromium 100+</div>
-                <div>Status: Ready for Developer Mode</div>
+                <div>Update: Overwrite folder & click Reload (↻)</div>
               </div>
             </div>
 

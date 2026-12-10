@@ -1,6 +1,7 @@
 import { db } from '../database/index.js';
 import { logger } from '../utils/logger.js';
 import { isDeviceOnline } from '../sockets/index.js';
+import { invalidateDeviceAuthCache } from '../api/middleware/auth.js';
 
 export interface DeviceUpdateParams {
   name?: string | undefined;
@@ -27,6 +28,7 @@ export async function updateDevice(deviceId: string, params: DeviceUpdateParams)
   }
 
   db.devices.update(deviceId, { ...(params.name ? { name: params.name } : {}) });
+  invalidateDeviceAuthCache(deviceId);
   logger.info(`Device updated: ${deviceId}`);
 
   const updated = db.devices.findFirst({ id: deviceId });
@@ -44,6 +46,7 @@ export async function revokeDevice(deviceId: string) {
   }
 
   db.devices.update(deviceId, { revokedAt: Date.now() });
+  invalidateDeviceAuthCache(deviceId);
   logger.info(`Device revoked: ${deviceId}`);
 }
 
