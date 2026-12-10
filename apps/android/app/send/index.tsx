@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -9,13 +9,16 @@ import {
   ScrollView,
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
-import { useRouter } from 'expo-router';
+import { useRouter, useLocalSearchParams } from 'expo-router';
 import { uploadFileToPc } from '../../src/services/transfers/transfer.service';
 import { sendDirectFile } from '../../src/services/network/directTransfer.service';
 import { fetchDevices } from '../../src/services/api/client';
 import { requestStoragePermissions } from '../../src/services/permissions/storagePermission';
 import { useApp } from '../../src/state/AppContext';
+import { BottomNav } from '../../src/components/BottomNav';
+import { ProgressBar } from '../../src/components/ProgressBar';
 import { COLORS } from '../../src/constants';
+import { formatBytes, formatSpeed, getFileBadge } from '../../src/utils/format';
 import type { Device } from '../../src/types';
 
 interface SelectedFile {
@@ -27,41 +30,49 @@ interface SelectedFile {
 
 export default function SendScreen() {
   const router = useRouter();
-  const { credentials, refreshTransfers, nearbyPeers, serverOnline } = useApp();
+  const { target } = useLocalSearchParams<{ target?: string }>();
+  const { credentials, effectiveDeviceName, refreshTransfers, nearbyPeers, serverOnline } = useApp();
+
   const [selectedFiles, setSelectedFiles] = useState<SelectedFile[]>([]);
   const [isUploading, setIsUploading] = useState(false);
   const [currentFileIndex, setCurrentFileIndex] = useState(0);
   const [currentFileProgress, setCurrentFileProgress] = useState(0);
   const [currentBytesSent, setCurrentBytesSent] = useState(0);
   const [currentTotalBytes, setCurrentTotalBytes] = useState(0);
+  const [speedBps, setSpeedBps] = useState(0);
 
-  // Device destination state
   const [devices, setDevices] = useState<Device[]>([]);
-  const [selectedTargetId, setSelectedTargetId] = useState<string>('pc-host');
-  const [loadingDevices, setLoadingDevices] = useState(false);
+  const [selectedTargetId, setSelectedTargetId] = useState<string>(target || 'pc-host');
+
+  const speedTrackerRef = useRef<{ lastBytes: number; lastTime: number }>({
+    lastBytes: 0,
+    lastTime: Date.now(),
+  });
+
+  useEffect(() => {
+    if (target) {
+      setSelectedTargetId(target);
+    }
+  }, [target]);
 
   useEffect(() => {
     (async () => {
       try {
-        setLoadingDevices(true);
         const list = await fetchDevices();
-        // Filter out current phone
         const others = list.filter((d) => d.id !== credentials?.deviceId && d.platform !== 'server');
         setDevices(others);
-      } catch (err) {
-        // PC is always default target
-      } finally {
-        setLoadingDevices(false);
+      } catch {
+        // PC & Wi-Fi peers remain selectable
       }
     })();
   }, [credentials?.deviceId]);
 
-  const handlePickDocuments = async () => {
+  const handlePickFiles = async (mimeFilter: string = '*/*') => {
     try {
       await requestStoragePermissions();
 
       const result = await DocumentPicker.getDocumentAsync({
-        type: '*/*',
+        type: mimeFilter,
         multiple: true,
         copyToCacheDirectory: true,
       });
@@ -75,14 +86,12 @@ export default function SendScreen() {
         }));
 
         setSelectedFiles((prev) => {
-          // Deduplicate by uri
           const existingUris = new Set(prev.map((f) => f.uri));
-          const filtered = newFiles.filter((f) => !existingUris.has(f.uri));
-          return [...prev, ...filtered];
+          return [...prev, ...newFiles.filter((f) => !existingUris.has(f.uri))];
         });
       }
     } catch (err: any) {
-      Alert.alert('Error', 'Failed to pick files: ' + err.message);
+      Alert.alert('File Picker Error', err.message || 'Could not select files');
     }
   };
 
@@ -109,11 +118,38 @@ export default function SendScreen() {
 
   const totalBatchSize = selectedFiles.reduce((acc, f) => acc + f.size, 0);
 
+  const onProgressTick = ({
+    percentage,
+    bytesSent,
+    totalBytes,
+  }: {
+    percentage: number;
+    bytesSent: number;
+    totalBytes: number;
+  }) => {
+    setCurrentFileProgress(percentage);
+    setCurrentBytesSent(bytesSent);
+    setCurrentTotalBytes(totalBytes);
+
+    const now = Date.now();
+    const dtMs = now - speedTrackerRef.current.lastTime;
+    if (dtMs >= 350) {
+      const deltaBytes = Math.max(0, bytesSent - speedTrackerRef.current.lastBytes);
+      setSpeedBps((deltaBytes / dtMs) * 1000);
+      speedTrackerRef.current = { lastBytes: bytesSent, lastTime: now };
+    }
+  };
+
   const handleUploadAll = async () => {
     if (selectedFiles.length === 0) return;
+    if (!selectedTargetId.startsWith('peer:') && !credentials?.serverUrl) {
+      Alert.alert('PC Not Connected', 'Pair with your PC or select a nearby Wi-Fi peer above.');
+      return;
+    }
 
     try {
       setIsUploading(true);
+      setSpeedBps(0);
 
       for (let i = 0; i < selectedFiles.length; i++) {
         const file = selectedFiles[i]!;
@@ -121,42 +157,26 @@ export default function SendScreen() {
         setCurrentFileProgress(0);
         setCurrentBytesSent(0);
         setCurrentTotalBytes(file.size);
+        speedTrackerRef.current = { lastBytes: 0, lastTime: Date.now() };
 
         if (selectedTargetId.startsWith('peer:')) {
           const parts = selectedTargetId.split(':');
           const peerIp = parts[1];
           const peerPort = parseInt(parts[2], 10) || 4545;
-          await sendDirectFile(
-            peerIp,
-            peerPort,
-            file,
-            credentials?.deviceName || 'Android Device',
-            ({ percentage, bytesSent, totalBytes }) => {
-              setCurrentFileProgress(percentage);
-              setCurrentBytesSent(bytesSent);
-              setCurrentTotalBytes(totalBytes);
-            }
-          );
+          await sendDirectFile(peerIp, peerPort, file, effectiveDeviceName, onProgressTick);
         } else {
-          await uploadFileToPc(
-            file,
-            ({ percentage, bytesSent, totalBytes }) => {
-              setCurrentFileProgress(percentage);
-              setCurrentBytesSent(bytesSent);
-              setCurrentTotalBytes(totalBytes);
-            },
-            selectedTargetId
-          );
+          await uploadFileToPc(file, onProgressTick, selectedTargetId);
         }
       }
 
       await refreshTransfers();
+      const count = selectedFiles.length;
+      setSelectedFiles([]);
 
-      Alert.alert(
-        'Success',
-        `Successfully transferred all ${selectedFiles.length} file(s) to ${getTargetName()}!`,
-        [{ text: 'OK', onPress: () => router.replace('/dashboard') }]
-      );
+      Alert.alert('Transfer Complete', `Sent ${count} file(s) to ${getTargetName()}.`, [
+        { text: 'Send More' },
+        { text: 'Dashboard', onPress: () => router.replace('/dashboard') },
+      ]);
     } catch (err: any) {
       Alert.alert('Upload Interrupted', err.message || 'Network error during upload');
     } finally {
@@ -167,469 +187,401 @@ export default function SendScreen() {
   const currentFile = selectedFiles[currentFileIndex];
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
-      {/* Target Device Selection */}
-      <View style={styles.card}>
-        <Text style={styles.sectionTitle}>Select Destination</Text>
-        <Text style={styles.subtitle}>
-          Send directly to your PC or another phone on the same Wi-Fi network.
-        </Text>
-
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.deviceRow}>
-          {/* PC Host Option */}
-          <TouchableOpacity
-            style={[
-              styles.deviceChip,
-              selectedTargetId === 'pc-host' && styles.deviceChipSelected,
-            ]}
-            onPress={() => !isUploading && setSelectedTargetId('pc-host')}
-          >
-            <Text style={styles.chipIcon}>💻</Text>
-            <View>
-              <Text
-                style={[
-                  styles.chipName,
-                  selectedTargetId === 'pc-host' && styles.chipNameSelected,
-                ]}
-              >
-                Host PC
-              </Text>
-              <Text style={styles.chipSub}>
-                {serverOnline ? 'Online (Hub)' : 'Offline'}
-              </Text>
-            </View>
-          </TouchableOpacity>
-
-          {/* Discovered Wi-Fi Peers (Phones, Tablets) */}
-          {nearbyPeers.map((peer) => {
-            const peerTargetId = `peer:${peer.ip}:${peer.port}`;
-            const isSelected = selectedTargetId === peerTargetId;
-            return (
-              <TouchableOpacity
-                key={peer.id}
-                style={[
-                  styles.deviceChip,
-                  isSelected && styles.deviceChipSelected,
-                  { borderColor: isSelected ? COLORS.primary : 'rgba(99, 102, 241, 0.4)' },
-                ]}
-                onPress={() => !isUploading && setSelectedTargetId(peerTargetId)}
-              >
-                <Text style={styles.chipIcon}>
-                  {peer.nodeType === 'android-peer' ? '📱' : '💻'}
+    <View style={styles.screen}>
+      <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+        {/* Destination Picker */}
+        <View style={styles.card}>
+          <Text style={styles.sectionTitle}>Destination</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.deviceRow}>
+            <TouchableOpacity
+              style={[styles.deviceChip, selectedTargetId === 'pc-host' && styles.deviceChipSelected]}
+              onPress={() => !isUploading && setSelectedTargetId('pc-host')}
+            >
+              <Text style={styles.chipIcon}>💻</Text>
+              <View>
+                <Text
+                  style={[
+                    styles.chipName,
+                    selectedTargetId === 'pc-host' && styles.chipNameSelected,
+                  ]}
+                >
+                  Host PC
                 </Text>
-                <View>
-                  <Text
-                    style={[
-                      styles.chipName,
-                      isSelected && styles.chipNameSelected,
-                    ]}
-                    numberOfLines={1}
-                  >
-                    {peer.name}
-                  </Text>
-                  <Text style={[styles.chipSub, styles.onlineText]}>
-                    Wi-Fi Direct
-                  </Text>
-                </View>
-              </TouchableOpacity>
-            );
-          })}
+                <Text style={styles.chipMeta}>
+                  {serverOnline ? 'Connected' : 'Offline'}
+                </Text>
+              </View>
+            </TouchableOpacity>
 
-          {/* Other Phones / Devices */}
-          {devices.map((device) => {
-            const isSelected = selectedTargetId === device.id;
-            const isOnline = device.status === 'online';
-            return (
+            {nearbyPeers.map((peer) => {
+              const peerId = `peer:${peer.ip}:${peer.port}`;
+              const isSelected = selectedTargetId === peerId;
+              return (
+                <TouchableOpacity
+                  key={peer.id}
+                  style={[styles.deviceChip, isSelected && styles.deviceChipSelected]}
+                  onPress={() => !isUploading && setSelectedTargetId(peerId)}
+                >
+                  <Text style={styles.chipIcon}>
+                    {peer.nodeType === 'android-peer' ? '📱' : '💻'}
+                  </Text>
+                  <View>
+                    <Text
+                      style={[styles.chipName, isSelected && styles.chipNameSelected]}
+                      numberOfLines={1}
+                    >
+                      {peer.name}
+                    </Text>
+                    <Text style={styles.chipMeta}>{peer.ip}</Text>
+                  </View>
+                </TouchableOpacity>
+              );
+            })}
+
+            {devices.map((d) => (
               <TouchableOpacity
-                key={device.id}
-                style={[
-                  styles.deviceChip,
-                  isSelected && styles.deviceChipSelected,
-                ]}
-                onPress={() => !isUploading && setSelectedTargetId(device.id)}
+                key={d.id}
+                style={[styles.deviceChip, selectedTargetId === d.id && styles.deviceChipSelected]}
+                onPress={() => !isUploading && setSelectedTargetId(d.id)}
               >
                 <Text style={styles.chipIcon}>📱</Text>
                 <View>
                   <Text
-                    style={[
-                      styles.chipName,
-                      isSelected && styles.chipNameSelected,
-                    ]}
+                    style={[styles.chipName, selectedTargetId === d.id && styles.chipNameSelected]}
                     numberOfLines={1}
                   >
-                    {device.name}
+                    {d.name}
                   </Text>
-                  <Text
-                    style={[
-                      styles.chipSub,
-                      isOnline ? styles.onlineText : styles.offlineText,
-                    ]}
-                  >
-                    {isOnline ? 'Online' : 'Offline'}
-                  </Text>
+                  <Text style={styles.chipMeta}>Paired</Text>
                 </View>
               </TouchableOpacity>
-            );
-          })}
-        </ScrollView>
-      </View>
-
-      {/* File Selection Card */}
-      <View style={[styles.card, { marginTop: 16 }]}>
-        <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionTitle}>Files to Send</Text>
-          {selectedFiles.length > 0 && !isUploading && (
-            <TouchableOpacity onPress={clearAllFiles}>
-              <Text style={styles.clearAllText}>Clear All</Text>
-            </TouchableOpacity>
-          )}
+            ))}
+          </ScrollView>
         </View>
 
-        <Text style={styles.subtitle}>
-          Select one or multiple files to stream over your local Wi-Fi.
-        </Text>
-
-        {selectedFiles.length === 0 ? (
-          <TouchableOpacity style={styles.dropZone} onPress={handlePickDocuments}>
-            <Text style={styles.dropIcon}>📁</Text>
-            <Text style={styles.dropText}>Tap to select files (Multiple allowed)</Text>
-            <Text style={styles.dropSub}>Photos, Videos, PDFs, ZIPs, APKs, or any file</Text>
+        {/* File Picker Buttons */}
+        <View style={styles.pickerRow}>
+          <TouchableOpacity
+            style={styles.pickerPrimary}
+            onPress={() => handlePickFiles('*/*')}
+            disabled={isUploading}
+          >
+            <Text style={styles.pickerTitle}>+ Select Files</Text>
+            <Text style={styles.pickerSub}>Documents, APKs, Archives, Any</Text>
           </TouchableOpacity>
-        ) : (
-          <View style={styles.fileListCard}>
-            {/* Header info */}
-            <View style={styles.batchSummaryRow}>
-              <Text style={styles.batchCountText}>
-                {selectedFiles.length} file{selectedFiles.length !== 1 ? 's' : ''} selected
+
+          <TouchableOpacity
+            style={styles.pickerSecondary}
+            onPress={() => handlePickFiles('image/*')}
+            disabled={isUploading}
+          >
+            <Text style={styles.pickerTitle}>+ Photos</Text>
+            <Text style={styles.pickerSub}>Images</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* Queue List */}
+        {selectedFiles.length > 0 ? (
+          <View style={styles.card}>
+            <View style={styles.queueHeader}>
+              <Text style={styles.sectionTitle}>
+                Queue ({selectedFiles.length}) • {formatBytes(totalBatchSize)}
               </Text>
-              <Text style={styles.batchSizeText}>
-                {(totalBatchSize / 1024 / 1024).toFixed(2)} MB total
-              </Text>
-            </View>
-
-            {/* List of files */}
-            <View style={styles.itemsList}>
-              {selectedFiles.map((file, idx) => {
-                const isCurrentlyUploading = isUploading && currentFileIndex === idx;
-                const isDone = isUploading && currentFileIndex > idx;
-
-                return (
-                  <View key={file.uri + idx} style={styles.fileItemRow}>
-                    <Text style={styles.fileRowIcon}>
-                      {isDone ? '✓' : isCurrentlyUploading ? '⏳' : '📄'}
-                    </Text>
-                    <View style={styles.fileRowDetails}>
-                      <Text style={styles.fileRowName} numberOfLines={1}>
-                        {file.name}
-                      </Text>
-                      <Text style={styles.fileRowMeta}>
-                        {(file.size / 1024 / 1024).toFixed(2)} MB
-                        {isDone ? ' • Transferred' : isCurrentlyUploading ? ' • Uploading...' : ''}
-                      </Text>
-                    </View>
-                    {!isUploading && (
-                      <TouchableOpacity
-                        onPress={() => removeFile(idx)}
-                        style={styles.removeBtn}
-                        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                      >
-                        <Text style={styles.removeBtnText}>✕</Text>
-                      </TouchableOpacity>
-                    )}
-                  </View>
-                );
-              })}
-            </View>
-
-            {/* In-Flight Upload Progress */}
-            {isUploading && currentFile && (
-              <View style={styles.progressContainer}>
-                <View style={styles.currentUploadHeader}>
-                  <Text style={styles.currentUploadTitle} numberOfLines={1}>
-                    Sending ({currentFileIndex + 1}/{selectedFiles.length}): {currentFile.name}
-                  </Text>
-                </View>
-                <View style={styles.progressBarBg}>
-                  <View style={[styles.progressBarFill, { width: `${currentFileProgress}%` }]} />
-                </View>
-                <View style={styles.progressMeta}>
-                  <Text style={styles.progressText}>{currentFileProgress}%</Text>
-                  <Text style={styles.progressText}>
-                    {(currentBytesSent / 1024 / 1024).toFixed(2)} / {(currentTotalBytes / 1024 / 1024).toFixed(2)} MB
-                  </Text>
-                </View>
-              </View>
-            )}
-
-            {/* Action Buttons */}
-            <View style={styles.btnRow}>
               {!isUploading ? (
-                <>
-                  <TouchableOpacity
-                    style={styles.btnSecondary}
-                    onPress={handlePickDocuments}
-                  >
-                    <Text style={styles.btnSecondaryText}>+ Add More</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity style={styles.btnPrimary} onPress={handleUploadAll}>
-                    <Text style={styles.btnPrimaryText}>
-                      Send {selectedFiles.length} File{selectedFiles.length !== 1 ? 's' : ''} Now
-                    </Text>
-                  </TouchableOpacity>
-                </>
-              ) : (
-                <View style={styles.uploadingNotice}>
-                  <ActivityIndicator color={COLORS.primary} size="small" />
-                  <Text style={styles.uploadingText}>
-                    Streaming file {currentFileIndex + 1} of {selectedFiles.length} to {getTargetName()}...
-                  </Text>
-                </View>
-              )}
+                <TouchableOpacity onPress={clearAllFiles}>
+                  <Text style={styles.clearLink}>Clear All</Text>
+                </TouchableOpacity>
+              ) : null}
             </View>
+
+            {selectedFiles.map((file, idx) => {
+              const badge = getFileBadge(file.name, file.mimeType);
+              const isCurrent = isUploading && idx === currentFileIndex;
+              const isDone = isUploading && idx < currentFileIndex;
+              return (
+                <View key={`${file.uri}-${idx}`} style={styles.fileRow}>
+                  <View style={[styles.fileBadge, { backgroundColor: badge.bg }]}>
+                    <Text style={{ fontSize: 16 }}>{badge.icon}</Text>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.fileName} numberOfLines={1}>
+                      {file.name}
+                    </Text>
+                    <Text style={styles.fileMeta}>
+                      {formatBytes(file.size)}
+                      {isCurrent ? ` • Uploading ${currentFileProgress}%` : ''}
+                      {isDone ? ' • Sent' : ''}
+                    </Text>
+                  </View>
+                  {!isUploading ? (
+                    <TouchableOpacity style={styles.removeBtn} onPress={() => removeFile(idx)}>
+                      <Text style={styles.removeBtnText}>✕</Text>
+                    </TouchableOpacity>
+                  ) : null}
+                </View>
+              );
+            })}
+          </View>
+        ) : (
+          <View style={styles.emptyCard}>
+            <Text style={styles.emptyTitle}>No files queued</Text>
+            <Text style={styles.emptyText}>
+              Pick one or multiple files above to stream at full local Wi-Fi speed to {getTargetName()}.
+            </Text>
           </View>
         )}
-      </View>
-    </ScrollView>
+
+        {/* Active Progress Card */}
+        {isUploading && currentFile ? (
+          <View style={styles.progressCard}>
+            <View style={styles.progressTop}>
+              <Text style={styles.progressTitle} numberOfLines={1}>
+                Sending {currentFileIndex + 1}/{selectedFiles.length}: {currentFile.name}
+              </Text>
+              <Text style={styles.progressPct}>{currentFileProgress}%</Text>
+            </View>
+            <ProgressBar percentage={currentFileProgress} color={COLORS.primaryLight} height={8} />
+            <View style={styles.progressMetaRow}>
+              <Text style={styles.progressMeta}>
+                {formatBytes(currentBytesSent)} / {formatBytes(currentTotalBytes)}
+              </Text>
+              <Text style={styles.progressSpeed}>{formatSpeed(speedBps)}</Text>
+            </View>
+          </View>
+        ) : null}
+
+        <TouchableOpacity
+          style={[
+            styles.sendBtn,
+            (selectedFiles.length === 0 || isUploading) && styles.sendBtnDisabled,
+          ]}
+          disabled={selectedFiles.length === 0 || isUploading}
+          onPress={handleUploadAll}
+        >
+          {isUploading ? (
+            <ActivityIndicator color="#fff" />
+          ) : (
+            <Text style={styles.sendBtnText}>
+              Send {selectedFiles.length > 0 ? `${selectedFiles.length} File(s)` : ''} to {getTargetName()} ➔
+            </Text>
+          )}
+        </TouchableOpacity>
+      </ScrollView>
+
+      <BottomNav />
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
+  screen: {
     flex: 1,
     backgroundColor: COLORS.background,
   },
+  container: {
+    flex: 1,
+  },
   content: {
     padding: 16,
+    paddingBottom: 28,
   },
   card: {
     backgroundColor: COLORS.card,
-    borderRadius: 12,
-    padding: 16,
+    borderRadius: 14,
+    padding: 14,
     borderWidth: 1,
     borderColor: COLORS.cardBorder,
-  },
-  sectionHeaderRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
+    marginBottom: 14,
   },
   sectionTitle: {
     color: COLORS.text,
-    fontSize: 16,
-    fontWeight: 'bold',
-  },
-  clearAllText: {
-    color: '#f87171',
-    fontSize: 13,
-    fontWeight: '500',
-  },
-  subtitle: {
-    color: COLORS.textMuted,
-    fontSize: 12,
-    marginTop: 2,
-    marginBottom: 14,
+    fontSize: 15,
+    fontWeight: '700',
   },
   deviceRow: {
     flexDirection: 'row',
+    marginTop: 10,
   },
   deviceChip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    backgroundColor: '#1e293b',
+    backgroundColor: '#172033',
     paddingVertical: 8,
     paddingHorizontal: 12,
-    borderRadius: 8,
-    marginRight: 10,
+    borderRadius: 10,
+    marginRight: 8,
     borderWidth: 1,
-    borderColor: '#334155',
+    borderColor: '#293548',
   },
   deviceChipSelected: {
-    backgroundColor: 'rgba(99, 102, 241, 0.2)',
+    backgroundColor: 'rgba(99, 102, 241, 0.22)',
     borderColor: COLORS.primary,
   },
   chipIcon: {
-    fontSize: 20,
+    fontSize: 18,
   },
   chipName: {
-    color: COLORS.text,
+    color: COLORS.textSecondary,
     fontSize: 13,
-    fontWeight: '600',
-    maxWidth: 120,
+    fontWeight: '700',
   },
   chipNameSelected: {
-    color: '#818cf8',
+    color: '#fff',
   },
-  chipSub: {
+  chipMeta: {
     color: COLORS.textMuted,
     fontSize: 10,
   },
-  onlineText: {
-    color: '#34d399',
+  pickerRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 14,
   },
-  offlineText: {
-    color: '#94a3b8',
-  },
-  dropZone: {
-    borderWidth: 2,
-    borderColor: '#374151',
-    borderStyle: 'dashed',
-    borderRadius: 12,
-    padding: 30,
-    alignItems: 'center',
-    backgroundColor: 'rgba(31, 41, 55, 0.4)',
-  },
-  dropIcon: {
-    fontSize: 36,
-    marginBottom: 8,
-  },
-  dropText: {
-    color: COLORS.text,
-    fontSize: 15,
-    fontWeight: '600',
-  },
-  dropSub: {
-    color: COLORS.textMuted,
-    fontSize: 12,
-    marginTop: 4,
-  },
-  fileListCard: {
-    backgroundColor: '#1f2937',
-    borderRadius: 10,
-    padding: 14,
+  pickerPrimary: {
+    flex: 2,
+    backgroundColor: 'rgba(99, 102, 241, 0.14)',
+    borderColor: 'rgba(99, 102, 241, 0.4)',
     borderWidth: 1,
-    borderColor: '#374151',
+    borderRadius: 12,
+    padding: 14,
   },
-  batchSummaryRow: {
+  pickerSecondary: {
+    flex: 1,
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.cardBorder,
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 14,
+  },
+  pickerTitle: {
+    color: COLORS.text,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  pickerSub: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    marginTop: 3,
+  },
+  queueHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingBottom: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: '#374151',
     marginBottom: 10,
   },
-  batchCountText: {
-    color: '#818cf8',
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  batchSizeText: {
-    color: COLORS.textMuted,
+  clearLink: {
+    color: '#f87171',
     fontSize: 12,
+    fontWeight: '700',
   },
-  itemsList: {
-    gap: 8,
-    maxHeight: 260,
-  },
-  fileItemRow: {
+  fileRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#111827',
-    padding: 10,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: '#1f2937',
+    gap: 10,
+    paddingVertical: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#1e293b',
   },
-  fileRowIcon: {
-    fontSize: 18,
-    marginRight: 10,
-    color: '#818cf8',
+  fileBadge: {
+    width: 36,
+    height: 36,
+    borderRadius: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  fileRowDetails: {
-    flex: 1,
-  },
-  fileRowName: {
+  fileName: {
     color: COLORS.text,
     fontSize: 13,
     fontWeight: '600',
   },
-  fileRowMeta: {
+  fileMeta: {
     color: COLORS.textMuted,
     fontSize: 11,
-    marginTop: 1,
+    marginTop: 2,
   },
   removeBtn: {
     padding: 6,
   },
   removeBtnText: {
-    color: '#9ca3af',
+    color: COLORS.textMuted,
     fontSize: 14,
-    fontWeight: 'bold',
+    fontWeight: '700',
   },
-  progressContainer: {
-    marginTop: 14,
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: '#374151',
+  emptyCard: {
+    backgroundColor: COLORS.card,
+    borderRadius: 14,
+    padding: 24,
+    borderWidth: 1,
+    borderColor: COLORS.cardBorder,
+    marginBottom: 14,
+    alignItems: 'center',
   },
-  currentUploadHeader: {
-    marginBottom: 6,
+  emptyTitle: {
+    color: COLORS.text,
+    fontSize: 15,
+    fontWeight: '700',
+    marginBottom: 4,
   },
-  currentUploadTitle: {
-    color: '#34d399',
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  progressBarBg: {
-    height: 8,
-    backgroundColor: '#374151',
-    borderRadius: 4,
-    overflow: 'hidden',
-  },
-  progressBarFill: {
-    height: '100%',
-    backgroundColor: COLORS.primary,
-  },
-  progressMeta: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginTop: 6,
-  },
-  progressText: {
+  emptyText: {
     color: COLORS.textMuted,
     fontSize: 12,
+    textAlign: 'center',
+    lineHeight: 18,
   },
-  btnRow: {
-    flexDirection: 'row',
-    gap: 12,
-    marginTop: 14,
-  },
-  btnPrimary: {
-    flex: 2,
-    backgroundColor: COLORS.primary,
-    paddingVertical: 12,
-    borderRadius: 8,
-    alignItems: 'center',
-  },
-  btnPrimaryText: {
-    color: '#fff',
-    fontSize: 14,
-    fontWeight: 'bold',
-  },
-  btnSecondary: {
-    flex: 1,
-    backgroundColor: 'transparent',
+  progressCard: {
+    backgroundColor: COLORS.card,
+    borderRadius: 14,
+    padding: 14,
     borderWidth: 1,
-    borderColor: '#4b5563',
-    paddingVertical: 12,
-    borderRadius: 8,
-    alignItems: 'center',
+    borderColor: 'rgba(99, 102, 241, 0.4)',
+    marginBottom: 14,
   },
-  btnSecondaryText: {
-    color: COLORS.text,
-    fontSize: 14,
-  },
-  uploadingNotice: {
-    flex: 1,
+  progressTop: {
     flexDirection: 'row',
+    justifyContent: 'space-between',
     alignItems: 'center',
-    justifyContent: 'center',
+    marginBottom: 8,
     gap: 8,
-    paddingVertical: 8,
   },
-  uploadingText: {
+  progressTitle: {
+    flex: 1,
     color: COLORS.text,
     fontSize: 13,
+    fontWeight: '700',
+  },
+  progressPct: {
+    color: COLORS.primaryLight,
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  progressMetaRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginTop: 8,
+  },
+  progressMeta: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+  },
+  progressSpeed: {
+    color: '#34d399',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  sendBtn: {
+    backgroundColor: COLORS.primary,
+    borderRadius: 12,
+    paddingVertical: 15,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  sendBtnDisabled: {
+    opacity: 0.45,
+  },
+  sendBtnText: {
+    color: '#fff',
+    fontSize: 15,
+    fontWeight: '800',
   },
 });

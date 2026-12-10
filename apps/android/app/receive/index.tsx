@@ -1,7 +1,8 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
+  TextInput,
   TouchableOpacity,
   StyleSheet,
   ActivityIndicator,
@@ -11,100 +12,113 @@ import {
 } from 'react-native';
 import { useApp } from '../../src/state/AppContext';
 import { downloadFileFromPc, openFile } from '../../src/services/transfers/transfer.service';
+import { nativeServer } from '../../src/services/nativeServer/nativeServer.service';
 import { requestStoragePermissions } from '../../src/services/permissions/storagePermission';
+import { BottomNav } from '../../src/components/BottomNav';
+import { ProgressBar } from '../../src/components/ProgressBar';
 import { COLORS } from '../../src/constants';
-import type { Transfer } from '../../src/types';
+import {
+  formatBytes,
+  formatRelativeTime,
+  getFileBadge,
+  getFileCategory,
+  type FileCategory,
+} from '../../src/utils/format';
+import type { LocalVaultFile, Transfer } from '../../src/types';
 
-type DateFilter = 'all' | 'today' | 'yesterday' | 'previous';
+type ViewMode = 'inbox' | 'vault';
 
-interface DateGroupedTransfers {
-  title: string;
-  key: DateFilter;
-  transfers: Transfer[];
-}
+const CATEGORY_TABS: { key: FileCategory; label: string }[] = [
+  { key: 'all', label: 'All' },
+  { key: 'image', label: 'Images' },
+  { key: 'video', label: 'Videos' },
+  { key: 'doc', label: 'Docs' },
+  { key: 'apk', label: 'APKs' },
+];
 
 export default function ReceiveScreen() {
   const { credentials, transfers, refreshTransfers, isLoadingTransfers } = useApp();
+  const [mode, setMode] = useState<ViewMode>('inbox');
+  const [search, setSearch] = useState('');
+  const [category, setCategory] = useState<FileCategory>('all');
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadProgress, setDownloadProgress] = useState(0);
-  const [activeFilter, setActiveFilter] = useState<DateFilter>('all');
+  const [batchDownloading, setBatchDownloading] = useState(false);
 
-  // Filter out transfers initiated by this phone to PC
-  const incomingFiles = useMemo(() => {
+  // Local Downloads/DevDrop vault files
+  const [vaultFiles, setVaultFiles] = useState<LocalVaultFile[]>([]);
+  const [vaultSize, setVaultSize] = useState(0);
+  const [loadingVault, setLoadingVault] = useState(false);
+
+  const loadVault = useCallback(async () => {
+    setLoadingVault(true);
+    try {
+      const info = await nativeServer.listLocalFiles();
+      setVaultFiles(info.files || []);
+      setVaultSize(info.totalBytes || 0);
+    } catch {
+      // ignore
+    } finally {
+      setLoadingVault(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadVault();
+  }, [loadVault, transfers.length]);
+
+  const incomingTransfers = useMemo(() => {
+    const q = search.trim().toLowerCase();
     return transfers.filter((t) => {
-      if (credentials?.deviceId && t.sourceDeviceId === credentials.deviceId) {
-        return false;
-      }
+      if (credentials?.deviceId && t.sourceDeviceId === credentials.deviceId) return false;
+      if (q && !t.fileName.toLowerCase().includes(q)) return false;
+      if (category !== 'all' && getFileCategory(t.fileName, t.mimeType) !== category) return false;
       return true;
     });
-  }, [transfers, credentials?.deviceId]);
+  }, [transfers, credentials?.deviceId, search, category]);
 
-  // Date categorization (Today, Yesterday, Previous)
-  const groupedSections = useMemo(() => {
-    const now = new Date();
-    const todayStr = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-    const oneDayMs = 24 * 60 * 60 * 1000;
-    const yesterdayStr = todayStr - oneDayMs;
+  const pendingTransfers = useMemo(
+    () => incomingTransfers.filter((t) => t.status === 'available'),
+    [incomingTransfers]
+  );
 
-    const todayItems: Transfer[] = [];
-    const yesterdayItems: Transfer[] = [];
-    const previousItems: Transfer[] = [];
+  const filteredVaultFiles = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return vaultFiles.filter((f) => {
+      if (q && !f.name.toLowerCase().includes(q)) return false;
+      if (category !== 'all' && getFileCategory(f.name, f.mimeType) !== category) return false;
+      return true;
+    });
+  }, [vaultFiles, search, category]);
 
-    for (const t of incomingFiles) {
-      const itemTime = new Date(t.createdAt).getTime();
-      if (itemTime >= todayStr) {
-        todayItems.push(t);
-      } else if (itemTime >= yesterdayStr) {
-        yesterdayItems.push(t);
-      } else {
-        previousItems.push(t);
-      }
+  const openPathCleanly = async (filePath: string, mimeType?: string) => {
+    const opened = await nativeServer.openLocalFile(filePath, mimeType).catch(() => false);
+    if (!opened) {
+      const uri = filePath.startsWith('file://') ? filePath : `file://${filePath}`;
+      await openFile(uri, mimeType);
     }
+  };
 
-    const groups: DateGroupedTransfers[] = [];
-    if (todayItems.length > 0) {
-      groups.push({ title: 'Today', key: 'today', transfers: todayItems });
-    }
-    if (yesterdayItems.length > 0) {
-      groups.push({ title: 'Yesterday', key: 'yesterday', transfers: yesterdayItems });
-    }
-    if (previousItems.length > 0) {
-      groups.push({ title: 'Previous Dates', key: 'previous', transfers: previousItems });
-    }
-
-    return groups;
-  }, [incomingFiles]);
-
-  // Filtered list based on active pill
-  const displayedGroups = useMemo(() => {
-    if (activeFilter === 'all') return groupedSections;
-    return groupedSections.filter((g) => g.key === activeFilter);
-  }, [groupedSections, activeFilter]);
-
-  const handleOpenFile = async (transfer: Transfer) => {
+  const handleOpenTransfer = async (transfer: Transfer) => {
     try {
       await requestStoragePermissions();
 
-      // If already downloaded or received via direct drop
       if (transfer.status === 'completed') {
         const destPath = (transfer as any).storagePath || (transfer as any).filePath;
         if (destPath) {
-          const fileUri = destPath.startsWith('file://') ? destPath : `file://${destPath}`;
-          await openFile(fileUri, transfer.mimeType);
+          await openPathCleanly(destPath, transfer.mimeType);
           return;
         }
       }
 
-      // If not yet downloaded, download first then open
       setDownloadingId(transfer.id);
       setDownloadProgress(0);
-
       const localUri = await downloadFileFromPc(transfer, ({ percentage }) => {
         setDownloadProgress(percentage);
       });
 
-      await refreshTransfers();
-      await openFile(localUri, transfer.mimeType);
+      await Promise.all([refreshTransfers(), loadVault()]);
+      await openPathCleanly(localUri, transfer.mimeType);
     } catch (err: any) {
       Alert.alert('Cannot Open File', err.message || 'Error downloading or opening file.');
     } finally {
@@ -112,346 +126,439 @@ export default function ReceiveScreen() {
     }
   };
 
-  const getSenderName = (t: Transfer) => {
-    if (t.sourceDeviceId === 'pc-host') return 'Host PC';
-    return t.sourceDeviceId || 'Nearby Device';
+  const handleDownloadAllPending = async () => {
+    if (pendingTransfers.length === 0) return;
+    setBatchDownloading(true);
+    try {
+      await requestStoragePermissions();
+      for (const item of pendingTransfers) {
+        setDownloadingId(item.id);
+        setDownloadProgress(0);
+        await downloadFileFromPc(item, ({ percentage }) => setDownloadProgress(percentage));
+      }
+      await Promise.all([refreshTransfers(), loadVault()]);
+      Alert.alert('All Saved', `Saved ${pendingTransfers.length} file(s) to Downloads/DevDrop.`);
+    } catch (err: any) {
+      Alert.alert('Batch Download Stopped', err.message || 'Error downloading queued files.');
+    } finally {
+      setDownloadingId(null);
+      setBatchDownloading(false);
+    }
   };
 
-  const getFileIcon = (name: string, mime?: string) => {
-    const ext = name.split('.').pop()?.toLowerCase();
-    if (['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(ext || '') || mime?.startsWith('image/')) return '🖼️';
-    if (['mp4', 'mkv', 'mov', 'avi'].includes(ext || '') || mime?.startsWith('video/')) return '🎬';
-    if (['pdf'].includes(ext || '')) return '📕';
-    if (['zip', 'rar', '7z', 'tar', 'gz'].includes(ext || '')) return '📦';
-    if (['apk'].includes(ext || '')) return '🤖';
-    if (['mp3', 'wav', 'aac', 'flac'].includes(ext || '') || mime?.startsWith('audio/')) return '🎵';
-    if (['txt', 'md', 'json', 'ts', 'js'].includes(ext || '')) return '📝';
-    return '📄';
+  const handleDeleteVaultFile = (file: LocalVaultFile) => {
+    Alert.alert('Delete File?', `Remove "${file.name}" from Downloads/DevDrop?`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: async () => {
+          await nativeServer.deleteLocalFile(file.path);
+          loadVault();
+        },
+      },
+    ]);
   };
 
   return (
-    <ScrollView
-      style={styles.container}
-      contentContainerStyle={styles.content}
-      refreshControl={
-        <RefreshControl refreshing={isLoadingTransfers} onRefresh={refreshTransfers} />
-      }
-    >
-      <View style={styles.header}>
-        <Text style={styles.title}>Received Files</Text>
-        <Text style={styles.subtitle}>
-          Tap any file to open it directly in your default viewer.
-        </Text>
-      </View>
-
-      {/* Storage Folder Indicator */}
-      <View style={styles.folderNotice}>
-        <Text style={styles.folderNoticeIcon}>📁</Text>
-        <Text style={styles.folderNoticeText}>
-          Saved to: <Text style={styles.folderNoticePath}>Downloads/DevDrop</Text>
-        </Text>
-      </View>
-
-      {/* Date Filter Pills */}
-      <View style={styles.filterBar}>
-        <TouchableOpacity
-          style={[styles.filterPill, activeFilter === 'all' && styles.filterPillActive]}
-          onPress={() => setActiveFilter('all')}
-        >
-          <Text style={[styles.filterPillText, activeFilter === 'all' && styles.filterPillTextActive]}>
-            All ({incomingFiles.length})
-          </Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={[styles.filterPill, activeFilter === 'today' && styles.filterPillActive]}
-          onPress={() => setActiveFilter('today')}
-        >
-          <Text style={[styles.filterPillText, activeFilter === 'today' && styles.filterPillTextActive]}>
-            Today
-          </Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={[styles.filterPill, activeFilter === 'yesterday' && styles.filterPillActive]}
-          onPress={() => setActiveFilter('yesterday')}
-        >
-          <Text style={[styles.filterPillText, activeFilter === 'yesterday' && styles.filterPillTextActive]}>
-            Yesterday
-          </Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={[styles.filterPill, activeFilter === 'previous' && styles.filterPillActive]}
-          onPress={() => setActiveFilter('previous')}
-        >
-          <Text style={[styles.filterPillText, activeFilter === 'previous' && styles.filterPillTextActive]}>
-            Older
-          </Text>
-        </TouchableOpacity>
-      </View>
-
-      {displayedGroups.length === 0 ? (
-        <View style={styles.emptyCard}>
-          <Text style={styles.emptyIcon}>📥</Text>
-          <Text style={styles.emptyTitle}>No files found</Text>
-          <Text style={styles.emptyText}>
-            {activeFilter === 'all'
-              ? 'Files sent from your PC or other phones on the Wi-Fi network will appear here.'
-              : `No files found for this time filter (${activeFilter}).`}
-          </Text>
+    <View style={styles.screen}>
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={styles.content}
+        refreshControl={
+          <RefreshControl
+            tintColor={COLORS.primaryLight}
+            refreshing={isLoadingTransfers || loadingVault}
+            onRefresh={() => {
+              refreshTransfers();
+              loadVault();
+            }}
+          />
+        }
+      >
+        {/* Mode Switcher */}
+        <View style={styles.modeTabs}>
+          <TouchableOpacity
+            style={[styles.modeTab, mode === 'inbox' && styles.modeTabActive]}
+            onPress={() => setMode('inbox')}
+          >
+            <Text style={[styles.modeTabText, mode === 'inbox' && styles.modeTabTextActive]}>
+              Transfer Inbox ({incomingTransfers.length})
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.modeTab, mode === 'vault' && styles.modeTabActive]}
+            onPress={() => {
+              setMode('vault');
+              loadVault();
+            }}
+          >
+            <Text style={[styles.modeTabText, mode === 'vault' && styles.modeTabTextActive]}>
+              Phone Vault ({vaultFiles.length})
+            </Text>
+          </TouchableOpacity>
         </View>
-      ) : (
-        displayedGroups.map((group) => (
-          <View key={group.key} style={styles.groupSection}>
-            <View style={styles.groupHeaderRow}>
-              <Text style={styles.groupTitle}>{group.title}</Text>
-              <Text style={styles.groupCount}>{group.transfers.length} files</Text>
+
+        {/* Search Input */}
+        <TextInput
+          style={styles.searchInput}
+          value={search}
+          onChangeText={setSearch}
+          placeholder="Search files by name..."
+          placeholderTextColor={COLORS.textMuted}
+        />
+
+        {/* Category Filter Strip */}
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.filterRow}>
+          {CATEGORY_TABS.map((tab) => (
+            <TouchableOpacity
+              key={tab.key}
+              style={[styles.filterPill, category === tab.key && styles.filterPillActive]}
+              onPress={() => setCategory(tab.key)}
+            >
+              <Text
+                style={[styles.filterPillText, category === tab.key && styles.filterPillTextActive]}
+              >
+                {tab.label}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
+
+        {mode === 'inbox' ? (
+          <>
+            {pendingTransfers.length > 1 ? (
+              <TouchableOpacity
+                style={styles.batchBtn}
+                onPress={handleDownloadAllPending}
+                disabled={batchDownloading}
+              >
+                <Text style={styles.batchBtnText}>
+                  {batchDownloading
+                    ? `Downloading queue (${downloadProgress}%)...`
+                    : `Save All ${pendingTransfers.length} Pending Files to Phone ↓`}
+                </Text>
+              </TouchableOpacity>
+            ) : null}
+
+            {incomingTransfers.length === 0 ? (
+              <View style={styles.emptyCard}>
+                <Text style={styles.emptyTitle}>No matching incoming files</Text>
+                <Text style={styles.emptyText}>
+                  Files sent from your PC or nearby Wi-Fi devices will appear here automatically.
+                </Text>
+              </View>
+            ) : (
+              incomingTransfers.map((t) => {
+                const isDownloading = downloadingId === t.id;
+                const badge = getFileBadge(t.fileName, t.mimeType);
+                const isPending = t.status === 'available';
+
+                return (
+                  <View key={t.id} style={styles.fileCard}>
+                    <View style={styles.fileRow}>
+                      <View style={[styles.iconBox, { backgroundColor: badge.bg }]}>
+                        <Text style={{ fontSize: 18 }}>{badge.icon}</Text>
+                      </View>
+                      <View style={styles.fileInfo}>
+                        <Text style={styles.fileName} numberOfLines={1}>
+                          {t.fileName}
+                        </Text>
+                        <Text style={styles.fileMeta}>
+                          {formatBytes(t.fileSize)} • {t.sourceDeviceId === 'pc-host' ? 'Host PC' : t.sourceDeviceId} •{' '}
+                          {formatRelativeTime(t.createdAt)}
+                        </Text>
+                      </View>
+                      <TouchableOpacity
+                        style={[
+                          styles.actionPill,
+                          isPending ? styles.actionDownload : styles.actionOpen,
+                        ]}
+                        onPress={() => handleOpenTransfer(t)}
+                        disabled={isDownloading}
+                      >
+                        {isDownloading ? (
+                          <ActivityIndicator size="small" color="#fff" />
+                        ) : (
+                          <Text style={styles.actionPillText}>
+                            {isPending ? 'Save' : 'Open'}
+                          </Text>
+                        )}
+                      </TouchableOpacity>
+                    </View>
+                    {isDownloading ? (
+                      <View style={{ marginTop: 10 }}>
+                        <ProgressBar percentage={downloadProgress} color={COLORS.accent} height={5} />
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })
+            )}
+          </>
+        ) : (
+          <>
+            <View style={styles.vaultSummary}>
+              <Text style={styles.vaultSummaryText}>
+                Folder: <Text style={{ color: COLORS.primaryLight }}>Downloads/DevDrop</Text>
+              </Text>
+              <Text style={styles.vaultSummarySize}>{formatBytes(vaultSize)}</Text>
             </View>
 
-            {group.transfers.map((transfer) => {
-              const isDownloading = downloadingId === transfer.id;
-              const isCompleted = transfer.status === 'completed';
-              const sender = getSenderName(transfer);
-
-              return (
-                <TouchableOpacity
-                  key={transfer.id}
-                  style={styles.card}
-                  activeOpacity={0.7}
-                  onPress={() => handleOpenFile(transfer)}
-                  disabled={isDownloading}
-                >
-                  <View style={styles.fileRow}>
-                    <Text style={styles.fileIcon}>
-                      {getFileIcon(transfer.fileName, transfer.mimeType)}
-                    </Text>
-                    <View style={styles.fileDetails}>
-                      <Text style={styles.fileName} numberOfLines={1}>
-                        {transfer.fileName}
-                      </Text>
-                      <Text style={styles.fileMeta}>
-                        {(transfer.fileSize / 1024 / 1024).toFixed(2)} MB • From {sender}
-                      </Text>
-                      <Text style={styles.fileTime}>
-                        {new Date(transfer.createdAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </Text>
-                    </View>
-
-                    <View style={styles.actionCol}>
-                      {isDownloading ? (
-                        <View style={styles.progressContainer}>
-                          <ActivityIndicator size="small" color={COLORS.primary} />
-                          <Text style={styles.progressText}>{downloadProgress}%</Text>
-                        </View>
-                      ) : isCompleted ? (
-                        <View style={styles.openBadge}>
-                          <Text style={styles.openBadgeText}>Tap to Open 📂</Text>
-                        </View>
-                      ) : (
-                        <View style={styles.downloadBadge}>
-                          <Text style={styles.downloadBadgeText}>Download 📥</Text>
-                        </View>
-                      )}
+            {filteredVaultFiles.length === 0 ? (
+              <View style={styles.emptyCard}>
+                <Text style={styles.emptyTitle}>Vault is empty</Text>
+                <Text style={styles.emptyText}>
+                  Any file saved to Downloads/DevDrop can be browsed, opened, or shared offline right here.
+                </Text>
+              </View>
+            ) : (
+              filteredVaultFiles.map((file) => {
+                const badge = getFileBadge(file.name, file.mimeType);
+                return (
+                  <View key={file.path} style={styles.fileCard}>
+                    <View style={styles.fileRow}>
+                      <View style={[styles.iconBox, { backgroundColor: badge.bg }]}>
+                        <Text style={{ fontSize: 18 }}>{badge.icon}</Text>
+                      </View>
+                      <View style={styles.fileInfo}>
+                        <Text style={styles.fileName} numberOfLines={1}>
+                          {file.name}
+                        </Text>
+                        <Text style={styles.fileMeta}>
+                          {formatBytes(file.size)} • {formatRelativeTime(file.modifiedAt)}
+                        </Text>
+                      </View>
+                      <TouchableOpacity
+                        style={[styles.actionPill, styles.actionOpen]}
+                        onPress={() => openPathCleanly(file.path, file.mimeType)}
+                      >
+                        <Text style={styles.actionPillText}>Open</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.shareBtn}
+                        onPress={() => openFile(`file://${file.path}`, file.mimeType).catch(() => {})}
+                      >
+                        <Text style={styles.shareBtnText}>↗</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.deleteBtn}
+                        onPress={() => handleDeleteVaultFile(file)}
+                      >
+                        <Text style={styles.deleteBtnText}>✕</Text>
+                      </TouchableOpacity>
                     </View>
                   </View>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-        ))
-      )}
-    </ScrollView>
+                );
+              })
+            )}
+          </>
+        )}
+      </ScrollView>
+
+      <BottomNav />
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
+  screen: {
     flex: 1,
     backgroundColor: COLORS.background,
   },
+  container: {
+    flex: 1,
+  },
   content: {
     padding: 16,
-    paddingBottom: 40,
+    paddingBottom: 28,
   },
-  header: {
+  modeTabs: {
+    flexDirection: 'row',
+    backgroundColor: COLORS.card,
+    borderRadius: 12,
+    padding: 4,
+    borderWidth: 1,
+    borderColor: COLORS.cardBorder,
     marginBottom: 12,
   },
-  title: {
-    fontSize: 22,
-    fontWeight: 'bold',
-    color: COLORS.text,
-  },
-  subtitle: {
-    fontSize: 13,
-    color: COLORS.textMuted,
-    marginTop: 4,
-    lineHeight: 18,
-  },
-  folderNotice: {
-    flexDirection: 'row',
+  modeTab: {
+    flex: 1,
+    paddingVertical: 10,
     alignItems: 'center',
-    backgroundColor: 'rgba(99, 102, 241, 0.12)',
-    borderColor: 'rgba(99, 102, 241, 0.3)',
+    borderRadius: 9,
+  },
+  modeTabActive: {
+    backgroundColor: COLORS.primary,
+  },
+  modeTabText: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  modeTabTextActive: {
+    color: '#fff',
+  },
+  searchInput: {
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.cardBorder,
     borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    color: COLORS.text,
+    fontSize: 13,
+    marginBottom: 10,
+  },
+  filterRow: {
+    flexDirection: 'row',
     marginBottom: 14,
   },
-  folderNoticeIcon: {
-    fontSize: 16,
-    marginRight: 8,
-  },
-  folderNoticeText: {
-    fontSize: 12,
-    color: '#c7d2fe',
-  },
-  folderNoticePath: {
-    fontWeight: 'bold',
-    color: '#ffffff',
-  },
-  filterBar: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 16,
-  },
   filterPill: {
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
     paddingVertical: 6,
-    borderRadius: 20,
+    borderRadius: 9999,
     backgroundColor: COLORS.card,
     borderWidth: 1,
     borderColor: COLORS.cardBorder,
+    marginRight: 8,
   },
   filterPillActive: {
-    backgroundColor: COLORS.primary,
+    backgroundColor: 'rgba(99, 102, 241, 0.22)',
     borderColor: COLORS.primary,
   },
   filterPillText: {
+    color: COLORS.textMuted,
     fontSize: 12,
     fontWeight: '600',
-    color: COLORS.textMuted,
   },
   filterPillTextActive: {
-    color: '#ffffff',
+    color: COLORS.primaryLight,
   },
-  groupSection: {
-    marginBottom: 18,
+  batchBtn: {
+    backgroundColor: COLORS.success,
+    borderRadius: 10,
+    paddingVertical: 11,
+    alignItems: 'center',
+    marginBottom: 12,
   },
-  groupHeaderRow: {
+  batchBtnText: {
+    color: '#fff',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  vaultSummary: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 8,
-    paddingHorizontal: 4,
+    backgroundColor: COLORS.card,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderWidth: 1,
+    borderColor: COLORS.cardBorder,
+    marginBottom: 12,
   },
-  groupTitle: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: COLORS.primary,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  groupCount: {
-    fontSize: 12,
+  vaultSummaryText: {
     color: COLORS.textMuted,
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  vaultSummarySize: {
+    color: COLORS.text,
+    fontSize: 12,
+    fontWeight: '700',
   },
   emptyCard: {
     backgroundColor: COLORS.card,
-    borderRadius: 12,
-    padding: 32,
+    borderRadius: 14,
+    padding: 28,
     alignItems: 'center',
     borderWidth: 1,
     borderColor: COLORS.cardBorder,
-    marginTop: 20,
-  },
-  emptyIcon: {
-    fontSize: 40,
-    marginBottom: 12,
   },
   emptyTitle: {
-    fontSize: 16,
-    fontWeight: 'bold',
     color: COLORS.text,
+    fontSize: 15,
+    fontWeight: '700',
     marginBottom: 6,
   },
   emptyText: {
-    fontSize: 13,
     color: COLORS.textMuted,
+    fontSize: 12,
     textAlign: 'center',
     lineHeight: 18,
   },
-  card: {
+  fileCard: {
     backgroundColor: COLORS.card,
-    borderRadius: 10,
+    borderRadius: 12,
     padding: 12,
-    marginBottom: 8,
     borderWidth: 1,
     borderColor: COLORS.cardBorder,
+    marginBottom: 10,
   },
   fileRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 10,
   },
-  fileIcon: {
-    fontSize: 26,
-    marginRight: 12,
+  iconBox: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  fileDetails: {
+  fileInfo: {
     flex: 1,
   },
   fileName: {
-    fontSize: 14,
-    fontWeight: '600',
     color: COLORS.text,
-    marginBottom: 2,
+    fontSize: 13,
+    fontWeight: '700',
   },
   fileMeta: {
-    fontSize: 11,
     color: COLORS.textMuted,
-    marginBottom: 2,
-  },
-  fileTime: {
-    fontSize: 10,
-    color: '#64748b',
-  },
-  actionCol: {
-    marginLeft: 8,
-  },
-  openBadge: {
-    backgroundColor: 'rgba(16, 185, 129, 0.15)',
-    borderColor: 'rgba(16, 185, 129, 0.4)',
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 6,
-  },
-  openBadgeText: {
     fontSize: 11,
-    fontWeight: '700',
-    color: '#34d399',
-  },
-  downloadBadge: {
-    backgroundColor: COLORS.primary,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 6,
-  },
-  downloadBadgeText: {
-    fontSize: 11,
-    fontWeight: '700',
-    color: '#ffffff',
-  },
-  progressContainer: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 8,
-  },
-  progressText: {
-    fontSize: 10,
-    color: COLORS.primary,
     marginTop: 2,
-    fontWeight: 'bold',
+  },
+  actionPill: {
+    paddingVertical: 7,
+    paddingHorizontal: 12,
+    borderRadius: 8,
+  },
+  actionDownload: {
+    backgroundColor: COLORS.primary,
+  },
+  actionOpen: {
+    backgroundColor: '#1e293b',
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  actionPillText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  shareBtn: {
+    backgroundColor: '#1e293b',
+    paddingVertical: 7,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  shareBtnText: {
+    color: COLORS.accent,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  deleteBtn: {
+    padding: 6,
+  },
+  deleteBtnText: {
+    color: '#f87171',
+    fontSize: 13,
+    fontWeight: '700',
   },
 });

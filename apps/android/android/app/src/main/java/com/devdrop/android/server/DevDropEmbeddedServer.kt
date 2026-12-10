@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.os.Environment
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
 import java.net.InetSocketAddress
@@ -35,19 +36,32 @@ class DevDropEmbeddedServer(
         private set
 
     fun getDevDropDirectory(): File {
-        // Try public Download/DevDrop directory first so files are user-visible in Downloads app
         val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         val devDropFolder = File(publicDownloads, "DevDrop")
         if (devDropFolder.exists() || devDropFolder.mkdirs()) {
             return devDropFolder
         }
-        // Fallback to app external files dir if public Downloads is restricted
         val externalFiles = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
         val fallbackFolder = File(externalFiles, "DevDrop")
         if (!fallbackFolder.exists()) {
             fallbackFolder.mkdirs()
         }
         return fallbackFolder
+    }
+
+    private fun resolveUniqueFile(dir: File, safeName: String): File {
+        var candidate = File(dir, safeName)
+        if (!candidate.exists()) return candidate
+
+        val dotIdx = safeName.lastIndexOf('.')
+        val base = if (dotIdx > 0) safeName.substring(0, dotIdx) else safeName
+        val ext = if (dotIdx > 0) safeName.substring(dotIdx) else ""
+        var counter = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "$base ($counter)$ext")
+            counter++
+        }
+        return candidate
     }
 
     fun start(preferredPort: Int = 4545): Int {
@@ -112,23 +126,53 @@ class DevDropEmbeddedServer(
 
     fun isServerRunning(): Boolean = isRunning.get()
 
+    /**
+     * Reads one CRLF-terminated ASCII/UTF-8 header line directly from the raw byte stream
+     * without buffering ahead into a separate character reader (preserves exact binary body boundaries).
+     */
+    private fun readHeaderLine(input: BufferedInputStream): String? {
+        val baos = ByteArrayOutputStream(128)
+        var b = input.read()
+        if (b == -1) return null
+        while (b != -1) {
+            if (b == '\n'.code) break
+            if (b != '\r'.code) {
+                baos.write(b)
+            }
+            b = input.read()
+        }
+        return baos.toString(StandardCharsets.UTF_8.name())
+    }
+
+    private fun readFixedBytes(input: BufferedInputStream, length: Int): ByteArray {
+        val data = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val read = input.read(data, offset, length - offset)
+            if (read == -1) break
+            offset += read
+        }
+        return if (offset == length) data else data.copyOf(offset)
+    }
+
     private fun handleClient(socket: Socket) {
         try {
-            socket.soTimeout = 30000
-            val rawInput = socket.getInputStream()
-            val rawOutput = socket.getOutputStream()
+            socket.soTimeout = 60000
+            socket.receiveBufferSize = 262144
+            val bufferedInput = BufferedInputStream(socket.getInputStream(), 262144)
+            val rawOutput = BufferedOutputStream(socket.getOutputStream(), 262144)
 
-            val headerReader = BufferedReader(InputStreamReader(rawInput, StandardCharsets.UTF_8))
-            val requestLine = headerReader.readLine() ?: return
+            val requestLine = readHeaderLine(bufferedInput) ?: return
             val requestParts = requestLine.split(" ")
             if (requestParts.size < 2) return
 
             val method = requestParts[0].uppercase()
             val fullPath = requestParts[1]
             val path = if (fullPath.contains("?")) fullPath.substringBefore("?") else fullPath
+            val query = if (fullPath.contains("?")) fullPath.substringAfter("?") else ""
 
             val headers = mutableMapOf<String, String>()
-            var line: String? = headerReader.readLine()
+            var line = readHeaderLine(bufferedInput)
             while (!line.isNullOrEmpty()) {
                 val colonIdx = line.indexOf(':')
                 if (colonIdx > 0) {
@@ -136,7 +180,7 @@ class DevDropEmbeddedServer(
                     val value = line.substring(colonIdx + 1).trim()
                     headers[key] = value
                 }
-                line = headerReader.readLine()
+                line = readHeaderLine(bufferedInput)
             }
 
             if (method == "OPTIONS") {
@@ -152,7 +196,7 @@ class DevDropEmbeddedServer(
                         put("nodeType", "android-peer")
                         put("deviceName", deviceName)
                         put("port", listeningPort)
-                        put("version", "1.0.0")
+                        put("version", "1.2.0")
                     }
                     sendJsonResponse(rawOutput, 200, res.toString())
                 }
@@ -167,21 +211,71 @@ class DevDropEmbeddedServer(
                     }
                     val res = JSONObject().apply {
                         put("success", true)
-                        put("data", org.json.JSONArray().put(selfObj))
+                        put("data", JSONArray().put(selfObj))
                     }
                     sendJsonResponse(rawOutput, 200, res.toString())
                 }
 
-                path == "/api/text/direct-drop" && method == "POST" -> {
-                    val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
-                    val bodyChars = CharArray(contentLength)
-                    var read = 0
-                    while (read < contentLength) {
-                        val r = headerReader.read(bodyChars, read, contentLength - read)
-                        if (r == -1) break
-                        read += r
+                path == "/api/files" && method == "GET" -> {
+                    val dir = getDevDropDirectory()
+                    val arr = JSONArray()
+                    val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: emptyList()
+                    for (f in files) {
+                        arr.put(JSONObject().apply {
+                            put("name", f.name)
+                            put("size", f.length())
+                            put("modifiedAt", f.lastModified())
+                        })
                     }
-                    val body = String(bodyChars, 0, read)
+                    val res = JSONObject().apply {
+                        put("success", true)
+                        put("data", arr)
+                    }
+                    sendJsonResponse(rawOutput, 200, res.toString())
+                }
+
+                path == "/api/files/download" && method == "GET" -> {
+                    val rawName = query.split("&")
+                        .firstOrNull { it.startsWith("name=") }
+                        ?.substringAfter("name=")
+                        ?.let { URLDecoder.decode(it, "UTF-8") } ?: ""
+                    val safeFileName = File(rawName).name
+                    val dir = getDevDropDirectory()
+                    val targetFile = File(dir, safeFileName)
+                    if (safeFileName.isEmpty() || !targetFile.exists() || !targetFile.isFile || !targetFile.canonicalPath.startsWith(dir.canonicalPath)) {
+                        val err = JSONObject().apply {
+                            put("success", false)
+                            put("error", "File not found")
+                        }
+                        sendJsonResponse(rawOutput, 404, err.toString())
+                        return
+                    }
+                    val totalSize = targetFile.length()
+                    val header = StringBuilder().apply {
+                        append("HTTP/1.1 200 OK\r\n")
+                        append("Server: DevDrop-Android-Peer/1.2\r\n")
+                        append("Content-Type: application/octet-stream\r\n")
+                        append("Content-Disposition: attachment; filename=\"${targetFile.name}\"\r\n")
+                        append("Content-Length: $totalSize\r\n")
+                        append("Access-Control-Allow-Origin: *\r\n")
+                        append("Connection: close\r\n")
+                        append("\r\n")
+                    }.toString()
+                    rawOutput.write(header.toByteArray(StandardCharsets.UTF_8))
+                    FileInputStream(targetFile).use { fis ->
+                        val buffer = ByteArray(262144)
+                        var n: Int
+                        while (fis.read(buffer).also { n = it } != -1) {
+                            rawOutput.write(buffer, 0, n)
+                        }
+                    }
+                    rawOutput.flush()
+                }
+
+                path == "/api/text/direct-drop" && method == "POST" -> {
+                    val contentLength = (headers["content-length"]?.toIntOrNull() ?: 0).coerceIn(0, 4 * 1024 * 1024)
+                    val bodyBytes = if (contentLength > 0) readFixedBytes(bufferedInput, contentLength) else ByteArray(0)
+                    val body = String(bodyBytes, StandardCharsets.UTF_8)
                     var textContent = body
                     var sender = headers["x-sender-name"] ?: "Nearby Device"
 
@@ -206,35 +300,38 @@ class DevDropEmbeddedServer(
                     try {
                         rawFileName = URLDecoder.decode(rawFileName, "UTF-8")
                     } catch (_: Exception) {}
-                    val sanitizedName = rawFileName.replace(Regex("[/\\\\?%*:|\"<>]"), "_")
+                    val sanitizedName = rawFileName.replace(Regex("[/\\\\?%*:|\"<>]"), "_").ifBlank { "file_${System.currentTimeMillis()}.bin" }
                     val senderName = headers["x-sender-name"] ?: "Nearby Device"
 
                     val baseDir = getDevDropDirectory()
-                    val destFile = File(baseDir, sanitizedName)
-                    val fos = FileOutputStream(destFile)
-
+                    val destFile = resolveUniqueFile(baseDir, sanitizedName)
                     var bytesReceived = 0L
-                    val buffer = ByteArray(65536)
-                    var lastProgressTime = System.currentTimeMillis()
 
-                    while (bytesReceived < contentLength) {
-                        val toRead = Math.min(buffer.size.toLong(), contentLength - bytesReceived).toInt()
-                        val r = rawInput.read(buffer, 0, toRead)
-                        if (r == -1) break
-                        fos.write(buffer, 0, r)
-                        bytesReceived += r
+                    BufferedOutputStream(FileOutputStream(destFile), 262144).use { bos ->
+                        val buffer = ByteArray(262144)
+                        var lastProgressTime = System.currentTimeMillis()
+                        while (contentLength == 0L || bytesReceived < contentLength) {
+                            val toRead = if (contentLength > 0L) {
+                                Math.min(buffer.size.toLong(), contentLength - bytesReceived).toInt()
+                            } else {
+                                buffer.size
+                            }
+                            val r = bufferedInput.read(buffer, 0, toRead)
+                            if (r == -1) break
+                            bos.write(buffer, 0, r)
+                            bytesReceived += r
 
-                        val now = System.currentTimeMillis()
-                        if (now - lastProgressTime > 150 || bytesReceived == contentLength) {
-                            lastProgressTime = now
-                            val pct = if (contentLength > 0) ((bytesReceived * 100) / contentLength).toInt() else 0
-                            listener.onTransferProgress(bytesReceived, contentLength, pct)
+                            val now = System.currentTimeMillis()
+                            if (now - lastProgressTime > 120 || (contentLength > 0L && bytesReceived == contentLength)) {
+                                lastProgressTime = now
+                                val pct = if (contentLength > 0) ((bytesReceived * 100) / contentLength).toInt() else 0
+                                listener.onTransferProgress(bytesReceived, contentLength, pct)
+                            }
+                            if (contentLength == 0L) break
                         }
+                        bos.flush()
                     }
-                    fos.flush()
-                    fos.close()
 
-                    // Index in Android Media Store so it appears immediately in Files/Downloads/Gallery
                     try {
                         MediaScannerConnection.scanFile(
                             context,
@@ -248,7 +345,7 @@ class DevDropEmbeddedServer(
                     }
 
                     listener.onFileReceived(
-                        sanitizedName,
+                        destFile.name,
                         destFile.absolutePath,
                         destFile.length(),
                         senderName
@@ -256,7 +353,7 @@ class DevDropEmbeddedServer(
 
                     val res = JSONObject().apply {
                         put("success", true)
-                        put("fileName", sanitizedName)
+                        put("fileName", destFile.name)
                         put("bytes", bytesReceived)
                         put("path", destFile.absolutePath)
                     }
@@ -308,7 +405,7 @@ class DevDropEmbeddedServer(
     ) {
         val header = StringBuilder().apply {
             append("HTTP/1.1 $statusCode $statusText\r\n")
-            append("Server: DevDrop-Android-Peer/1.0\r\n")
+            append("Server: DevDrop-Android-Peer/1.2\r\n")
             append("Content-Type: $contentType\r\n")
             append("Content-Length: ${body.size}\r\n")
             append("Access-Control-Allow-Origin: *\r\n")

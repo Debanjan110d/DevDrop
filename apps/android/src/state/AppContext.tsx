@@ -1,33 +1,47 @@
 import React, { createContext, useContext, useEffect, useReducer, useCallback, useRef } from 'react';
 import { AppState as RNAppState, type AppStateStatus } from 'react-native';
-import { getCredentials, clearCredentials, saveCredentials } from '../services/storage/secureStore';
+import Constants from 'expo-constants';
+import {
+  getCredentials,
+  clearCredentials,
+  getAppPreferences,
+  saveAppPreferences,
+} from '../services/storage/secureStore';
 import { fetchTransfers, checkServerHealth } from '../services/api/client';
 import { socketService, type SocketStatus } from '../services/sockets/socket.service';
 import { nativeServer, type DirectFileEvent, type DirectTextEvent } from '../services/nativeServer/nativeServer.service';
 import { peerDiscovery, type DiscoveredPeer } from '../services/network/peerDiscovery.service';
-import type { ServerConnectionConfig, Transfer } from '../types';
+import { updateService, type UpdateInfo } from '../services/updates/update.service';
+import type { AppPreferences, ServerConnectionConfig, Transfer } from '../types';
 
 interface AppState {
   isInitialized: boolean;
   isPaired: boolean;
   credentials: ServerConnectionConfig | null;
+  preferences: AppPreferences;
   serverOnline: boolean;
   socketStatus: SocketStatus;
   transfers: Transfer[];
   isLoadingTransfers: boolean;
   error: string | null;
-  // P2P & Autonomous Network State
   localIp: string | null;
   listeningPort: number;
   isServerRunning: boolean;
   nearbyPeers: DiscoveredPeer[];
   isScanningPeers: boolean;
   latestDirectDrop: { type: 'file' | 'text'; name?: string; text?: string; sender: string; timestamp: number } | null;
+  // Auto-update state
+  updateInfo: UpdateInfo | null;
+  isCheckingUpdate: boolean;
+  isDownloadingUpdate: boolean;
+  updateProgress: number;
+  updateError: string | null;
 }
 
 type AppAction =
-  | { type: 'INIT_START' }
-  | { type: 'INIT_SUCCESS'; payload: ServerConnectionConfig | null }
+  | { type: 'INIT_SUCCESS'; payload: { creds: ServerConnectionConfig | null; prefs: AppPreferences } }
+  | { type: 'SET_PREFERENCES'; payload: Partial<AppPreferences> }
+  | { type: 'SET_DEVICE_NAME'; payload: string }
   | { type: 'SET_SERVER_STATUS'; payload: boolean }
   | { type: 'SET_SOCKET_STATUS'; payload: SocketStatus }
   | { type: 'SET_TRANSFERS'; payload: Transfer[] }
@@ -38,12 +52,26 @@ type AppAction =
   | { type: 'SET_P2P_INFO'; payload: { localIp: string | null; port: number; isRunning: boolean } }
   | { type: 'SET_NEARBY_PEERS'; payload: DiscoveredPeer[] }
   | { type: 'SET_SCANNING_PEERS'; payload: boolean }
-  | { type: 'SET_LATEST_DIRECT_DROP'; payload: AppState['latestDirectDrop'] };
+  | { type: 'SET_LATEST_DIRECT_DROP'; payload: AppState['latestDirectDrop'] }
+  | { type: 'SET_UPDATE_INFO'; payload: UpdateInfo | null }
+  | { type: 'SET_CHECKING_UPDATE'; payload: boolean }
+  | { type: 'SET_DOWNLOADING_UPDATE'; payload: boolean }
+  | { type: 'SET_UPDATE_PROGRESS'; payload: number }
+  | { type: 'SET_UPDATE_ERROR'; payload: string | null };
+
+const defaultPreferences: AppPreferences = {
+  autoCheckUpdates: true,
+  autoDownloadUpdates: false,
+  lastUpdateCheckAt: null,
+  skippedVersion: null,
+  customDeviceName: null,
+};
 
 const initialState: AppState = {
   isInitialized: false,
   isPaired: false,
   credentials: null,
+  preferences: defaultPreferences,
   serverOnline: false,
   socketStatus: 'disconnected',
   transfers: [],
@@ -55,18 +83,35 @@ const initialState: AppState = {
   nearbyPeers: [],
   isScanningPeers: false,
   latestDirectDrop: null,
+  updateInfo: null,
+  isCheckingUpdate: false,
+  isDownloadingUpdate: false,
+  updateProgress: 0,
+  updateError: null,
 };
 
 function appReducer(state: AppState, action: AppAction): AppState {
   switch (action.type) {
-    case 'INIT_START':
-      return { ...state, isInitialized: false };
     case 'INIT_SUCCESS':
       return {
         ...state,
         isInitialized: true,
-        isPaired: !!action.payload,
-        credentials: action.payload,
+        isPaired: !!action.payload.creds,
+        credentials: action.payload.creds,
+        preferences: action.payload.prefs,
+      };
+    case 'SET_PREFERENCES':
+      return {
+        ...state,
+        preferences: { ...state.preferences, ...action.payload },
+      };
+    case 'SET_DEVICE_NAME':
+      return {
+        ...state,
+        preferences: { ...state.preferences, customDeviceName: action.payload },
+        credentials: state.credentials
+          ? { ...state.credentials, deviceName: action.payload }
+          : state.credentials,
       };
     case 'SET_SERVER_STATUS':
       return { ...state, serverOnline: action.payload };
@@ -82,15 +127,11 @@ function appReducer(state: AppState, action: AppAction): AppState {
       return { ...state, transfers: updated };
     }
     case 'TRANSFER_PROGRESS': {
-      const updated = state.transfers.map((t) => {
-        if (t.id === action.payload.transferId) {
-          return {
-            ...t,
-            bytesTransferred: action.payload.bytesTransferred,
-          };
-        }
-        return t;
-      });
+      const updated = state.transfers.map((t) =>
+        t.id === action.payload.transferId
+          ? { ...t, bytesTransferred: action.payload.bytesTransferred }
+          : t
+      );
       return { ...state, transfers: updated };
     }
     case 'UNPAIR':
@@ -117,12 +158,23 @@ function appReducer(state: AppState, action: AppAction): AppState {
       return { ...state, isScanningPeers: action.payload };
     case 'SET_LATEST_DIRECT_DROP':
       return { ...state, latestDirectDrop: action.payload };
+    case 'SET_UPDATE_INFO':
+      return { ...state, updateInfo: action.payload };
+    case 'SET_CHECKING_UPDATE':
+      return { ...state, isCheckingUpdate: action.payload };
+    case 'SET_DOWNLOADING_UPDATE':
+      return { ...state, isDownloadingUpdate: action.payload };
+    case 'SET_UPDATE_PROGRESS':
+      return { ...state, updateProgress: action.payload };
+    case 'SET_UPDATE_ERROR':
+      return { ...state, updateError: action.payload };
     default:
       return state;
   }
 }
 
 interface AppContextValue extends AppState {
+  effectiveDeviceName: string;
   refreshTransfers: () => Promise<void>;
   unpairDevice: () => Promise<void>;
   checkConnection: () => Promise<boolean>;
@@ -131,6 +183,11 @@ interface AppContextValue extends AppState {
   startMobileHost: () => Promise<number>;
   stopMobileHost: () => Promise<void>;
   clearLatestDirectDrop: () => void;
+  updatePreferences: (partial: Partial<AppPreferences>) => Promise<void>;
+  setCustomDeviceName: (name: string) => Promise<void>;
+  checkForAppUpdate: (options?: { ignoreSkipped?: boolean; autoDownload?: boolean }) => Promise<UpdateInfo | null>;
+  installAvailableUpdate: (info?: UpdateInfo) => Promise<boolean>;
+  dismissUpdateVersion: (version: string) => Promise<void>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -138,6 +195,13 @@ const AppContext = createContext<AppContextValue | null>(null);
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, dispatch] = useReducer(appReducer, initialState);
   const appStateRef = useRef<AppStateStatus>((RNAppState.currentState || 'active') as AppStateStatus);
+  const hasAutoCheckedRef = useRef(false);
+
+  const effectiveDeviceName =
+    state.preferences.customDeviceName ||
+    state.credentials?.deviceName ||
+    Constants.deviceName ||
+    'Android Device';
 
   const checkConnection = useCallback(async (): Promise<boolean> => {
     if (!state.credentials?.serverUrl) return false;
@@ -157,7 +221,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const list = await fetchTransfers();
       dispatch({ type: 'SET_TRANSFERS', payload: list });
     } catch {
-      // ignore
+      // ignore transient network errors
     }
   }, [state.isPaired]);
 
@@ -168,14 +232,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const setCredentialsAfterPairing = useCallback((creds: ServerConnectionConfig) => {
-    dispatch({ type: 'INIT_SUCCESS', payload: creds });
+    dispatch({
+      type: 'INIT_SUCCESS',
+      payload: { creds, prefs: state.preferences },
+    });
+    nativeServer.updateDeviceName(creds.deviceName).catch(() => {});
     socketService.connect(creds.serverUrl, creds.deviceToken);
-  }, []);
+  }, [state.preferences]);
 
   const scanNearbyPeers = useCallback(async () => {
     dispatch({ type: 'SET_SCANNING_PEERS', payload: true });
     try {
-      const peers = await peerDiscovery.scanSubnet(4545, (peer) => {
+      const peers = await peerDiscovery.scanSubnet(4545, () => {
         dispatch({
           type: 'SET_NEARBY_PEERS',
           payload: peerDiscovery.getCachedPeers(),
@@ -188,17 +256,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const startMobileHost = useCallback(async (): Promise<number> => {
-    const res = await nativeServer.startServer(
-      4545,
-      state.credentials?.deviceName || 'Android Device'
-    );
+    const res = await nativeServer.startServer(4545, effectiveDeviceName);
     const ip = await peerDiscovery.getLocalIp();
     dispatch({
       type: 'SET_P2P_INFO',
       payload: { localIp: ip, port: res.port, isRunning: res.isRunning },
     });
     return res.port;
-  }, [state.credentials?.deviceName]);
+  }, [effectiveDeviceName]);
 
   const stopMobileHost = useCallback(async () => {
     const res = await nativeServer.stopServer();
@@ -212,41 +277,156 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     dispatch({ type: 'SET_LATEST_DIRECT_DROP', payload: null });
   }, []);
 
-  // Initialize native micro-server & local Wi-Fi state on startup
+  const updatePreferences = useCallback(async (partial: Partial<AppPreferences>) => {
+    await saveAppPreferences(partial);
+    dispatch({ type: 'SET_PREFERENCES', payload: partial });
+  }, []);
+
+  const setCustomDeviceName = useCallback(async (rawName: string) => {
+    const clean = rawName.trim() || 'Android Device';
+    await saveAppPreferences({ customDeviceName: clean });
+    await nativeServer.updateDeviceName(clean).catch(() => {});
+    dispatch({ type: 'SET_DEVICE_NAME', payload: clean });
+  }, []);
+
+  const installAvailableUpdate = useCallback(
+    async (explicitInfo?: UpdateInfo): Promise<boolean> => {
+      const target = explicitInfo || state.updateInfo;
+      if (!target?.downloadUrl) return false;
+      dispatch({ type: 'SET_DOWNLOADING_UPDATE', payload: true });
+      dispatch({ type: 'SET_UPDATE_ERROR', payload: null });
+      dispatch({ type: 'SET_UPDATE_PROGRESS', payload: target.downloadedUri ? 100 : 0 });
+
+      try {
+        const result = await updateService.downloadAndInstallUpdate(target, ({ percentage }) => {
+          dispatch({ type: 'SET_UPDATE_PROGRESS', payload: percentage });
+        });
+        const cachedUri = await updateService.getDownloadedApkIfReady(target.version);
+        if (cachedUri) {
+          dispatch({ type: 'SET_UPDATE_INFO', payload: { ...target, downloadedUri: cachedUri } });
+        }
+        return result;
+      } catch (err: any) {
+        dispatch({ type: 'SET_UPDATE_ERROR', payload: err?.message || 'Update installation failed' });
+        throw err;
+      } finally {
+        dispatch({ type: 'SET_DOWNLOADING_UPDATE', payload: false });
+      }
+    },
+    [state.updateInfo]
+  );
+
+  const checkForAppUpdate = useCallback(
+    async (options?: { ignoreSkipped?: boolean; autoDownload?: boolean }): Promise<UpdateInfo | null> => {
+      dispatch({ type: 'SET_CHECKING_UPDATE', payload: true });
+      dispatch({ type: 'SET_UPDATE_ERROR', payload: null });
+
+      try {
+        const info = await updateService.checkForUpdates(state.credentials?.serverUrl);
+        dispatch({ type: 'SET_PREFERENCES', payload: { lastUpdateCheckAt: Date.now() } });
+
+        if (!info || !info.hasUpdate) {
+          dispatch({ type: 'SET_UPDATE_INFO', payload: null });
+          return null;
+        }
+
+        if (!options?.ignoreSkipped && state.preferences.skippedVersion === info.version) {
+          return null;
+        }
+
+        dispatch({ type: 'SET_UPDATE_INFO', payload: info });
+
+        const shouldAutoDownload =
+          (options?.autoDownload ?? state.preferences.autoDownloadUpdates) && !info.downloadedUri;
+
+        if (shouldAutoDownload) {
+          dispatch({ type: 'SET_DOWNLOADING_UPDATE', payload: true });
+          dispatch({ type: 'SET_UPDATE_PROGRESS', payload: 0 });
+          try {
+            const cachedUri = await updateService.downloadUpdateApk(info, ({ percentage }) => {
+              dispatch({ type: 'SET_UPDATE_PROGRESS', payload: percentage });
+            });
+            const updatedInfo = { ...info, downloadedUri: cachedUri };
+            dispatch({ type: 'SET_UPDATE_INFO', payload: updatedInfo });
+            return updatedInfo;
+          } finally {
+            dispatch({ type: 'SET_DOWNLOADING_UPDATE', payload: false });
+          }
+        }
+
+        return info;
+      } finally {
+        dispatch({ type: 'SET_CHECKING_UPDATE', payload: false });
+      }
+    },
+    [state.credentials?.serverUrl, state.preferences.autoDownloadUpdates, state.preferences.skippedVersion]
+  );
+
+  const dismissUpdateVersion = useCallback(
+    async (version: string) => {
+      await updatePreferences({ skippedVersion: version });
+      dispatch({ type: 'SET_UPDATE_INFO', payload: null });
+    },
+    [updatePreferences]
+  );
+
+  // Initialize SecureStore credentials & preferences + start native listener
   useEffect(() => {
+    let mounted = true;
     (async () => {
+      const [creds, prefs] = await Promise.all([
+        getCredentials().catch(() => null),
+        getAppPreferences().catch(() => defaultPreferences),
+      ]);
+
+      if (!mounted) return;
+      dispatch({ type: 'INIT_SUCCESS', payload: { creds, prefs } });
+
+      const broadcastName = prefs.customDeviceName || creds?.deviceName || Constants.deviceName || 'Android Device';
+
       try {
         const ip = await peerDiscovery.getLocalIp();
-        const serverStatus = await nativeServer.startServer(4545, 'Android Device');
-        dispatch({
-          type: 'SET_P2P_INFO',
-          payload: {
-            localIp: ip,
-            port: serverStatus.port || 4545,
-            isRunning: serverStatus.isRunning,
-          },
-        });
+        const serverStatus = await nativeServer.startServer(4545, broadcastName);
+        if (mounted) {
+          dispatch({
+            type: 'SET_P2P_INFO',
+            payload: {
+              localIp: ip,
+              port: serverStatus.port || 4545,
+              isRunning: serverStatus.isRunning,
+            },
+          });
+        }
       } catch (err) {
         console.warn('Native server auto-start note:', err);
       }
+
+      if (creds) {
+        socketService.connect(creds.serverUrl, creds.deviceToken);
+        try {
+          await checkServerHealth(creds.serverUrl);
+          if (mounted) dispatch({ type: 'SET_SERVER_STATUS', payload: true });
+        } catch {
+          if (mounted) dispatch({ type: 'SET_SERVER_STATUS', payload: false });
+        }
+      }
     })();
 
-    // Listen for direct drops from other mobile devices on the Wi-Fi
     const unsubFile = nativeServer.onFileReceived((evt: DirectFileEvent) => {
-      // Create a completed transfer entry in local history
       const directTransfer: Transfer = {
         id: `direct-file-${Date.now()}`,
         fileName: evt.fileName,
         fileSize: evt.fileSize,
         mimeType: 'application/octet-stream',
-        direction: 'mobile-to-pc', // received
+        direction: 'mobile-to-pc',
         status: 'completed',
         bytesTransferred: evt.fileSize,
         createdAt: new Date(evt.timestamp).toISOString(),
         completedAt: new Date(evt.timestamp).toISOString(),
         sourceDeviceId: evt.senderName,
         destinationDeviceId: 'me',
-      };
+        storagePath: evt.filePath,
+      } as Transfer;
       dispatch({ type: 'UPDATE_TRANSFER', payload: directTransfer });
       dispatch({
         type: 'SET_LATEST_DIRECT_DROP',
@@ -272,35 +452,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     return () => {
+      mounted = false;
       unsubFile();
       unsubText();
-    };
-  }, []);
-
-  // Initialize from SecureStore
-  useEffect(() => {
-    (async () => {
-      try {
-        const creds = await getCredentials();
-        dispatch({ type: 'INIT_SUCCESS', payload: creds });
-        if (creds) {
-          socketService.connect(creds.serverUrl, creds.deviceToken);
-          try {
-            await checkServerHealth(creds.serverUrl);
-            dispatch({ type: 'SET_SERVER_STATUS', payload: true });
-          } catch {
-            dispatch({ type: 'SET_SERVER_STATUS', payload: false });
-          }
-        }
-      } catch {
-        dispatch({ type: 'INIT_SUCCESS', payload: null });
-      }
-    })();
-
-    return () => {
       socketService.disconnect();
     };
   }, []);
+
+  // Trigger silent auto-update check once initialized when enabled
+  useEffect(() => {
+    if (!state.isInitialized || hasAutoCheckedRef.current) return;
+    hasAutoCheckedRef.current = true;
+    if (state.preferences.autoCheckUpdates) {
+      checkForAppUpdate().catch(() => {});
+    }
+  }, [state.isInitialized, state.preferences.autoCheckUpdates, checkForAppUpdate]);
 
   // Socket event subscriptions
   useEffect(() => {
@@ -318,7 +484,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, []);
 
-  // Socket-aware & foreground-only transfer sync (saves battery and Wi-Fi traffic)
+  // Socket-aware & foreground-only transfer sync
   useEffect(() => {
     if (!state.isPaired) return;
 
@@ -335,7 +501,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => clearInterval(interval);
   }, [state.isPaired, state.socketStatus, refreshTransfers, checkConnection]);
 
-  // Foreground-only peer discovery scan + instant sync when returning from background
+  // Foreground-only peer discovery scan + instant sync on resume
   useEffect(() => {
     scanNearbyPeers();
     const peerInterval = setInterval(() => {
@@ -366,6 +532,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     <AppContext.Provider
       value={{
         ...state,
+        effectiveDeviceName,
         refreshTransfers,
         unpairDevice,
         checkConnection,
@@ -374,6 +541,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         startMobileHost,
         stopMobileHost,
         clearLatestDirectDrop,
+        updatePreferences,
+        setCustomDeviceName,
+        checkForAppUpdate,
+        installAvailableUpdate,
+        dismissUpdateVersion,
       }}
     >
       {children}

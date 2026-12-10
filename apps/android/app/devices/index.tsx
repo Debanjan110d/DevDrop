@@ -13,6 +13,7 @@ import {
 import { useRouter } from 'expo-router';
 import { useApp } from '../../src/state/AppContext';
 import { fetchDevices, createPairingSession } from '../../src/services/api/client';
+import { BottomNav } from '../../src/components/BottomNav';
 import { COLORS } from '../../src/constants';
 import type { Device } from '../../src/types';
 
@@ -102,7 +103,8 @@ export default function DevicesScreen() {
   };
 
   return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+    <View style={{ flex: 1, backgroundColor: COLORS.background }}>
+      <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       {/* PC Host Card */}
       <View style={styles.card}>
         <Text style={styles.deviceIcon}>💻</Text>
@@ -246,6 +248,8 @@ export default function DevicesScreen() {
         </View>
       </Modal>
     </ScrollView>
+    <BottomNav />
+    </View>
   );
 }
 

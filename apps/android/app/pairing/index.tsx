@@ -10,7 +10,6 @@ import {
   ScrollView,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import Constants from 'expo-constants';
 import { useRouter } from 'expo-router';
 import { parseQRCode, pairWithServer } from '../../src/services/pairing/pairing.service';
 import { useApp } from '../../src/state/AppContext';
@@ -18,13 +17,13 @@ import { COLORS } from '../../src/constants';
 
 export default function PairingScreen() {
   const router = useRouter();
-  const { setCredentialsAfterPairing } = useApp();
+  const { setCredentialsAfterPairing, effectiveDeviceName, nearbyPeers, scanNearbyPeers, isScanningPeers } = useApp();
   const [permission, requestPermission] = useCameraPermissions();
 
   const [activeTab, setActiveTab] = useState<'qr' | 'manual'>('qr');
   const [manualUrl, setManualUrl] = useState('http://192.168.0.105:4545');
   const [manualToken, setManualToken] = useState('');
-  const [deviceName, setDeviceName] = useState(Constants.deviceName || 'Android Device');
+  const [deviceName, setDeviceName] = useState(effectiveDeviceName);
   const [isPairing, setIsPairing] = useState(false);
   const [scanned, setScanned] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -185,6 +184,49 @@ export default function PairingScreen() {
         </View>
       ) : (
         <View style={styles.manualForm}>
+          {/* Auto-detected Wi-Fi PCs */}
+          {nearbyPeers.filter((p) => p.nodeType === 'pc').length > 0 ? (
+            <View style={{ marginBottom: 12 }}>
+              <Text style={styles.label}>Detected PCs on Wi-Fi (Tap to Fill)</Text>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                {nearbyPeers
+                  .filter((p) => p.nodeType === 'pc')
+                  .map((pc) => {
+                    const url = `http://${pc.ip}:${pc.port}`;
+                    return (
+                      <TouchableOpacity
+                        key={pc.id}
+                        style={{
+                          backgroundColor: manualUrl === url ? 'rgba(99, 102, 241, 0.25)' : '#1e293b',
+                          borderColor: manualUrl === url ? COLORS.primary : '#334155',
+                          borderWidth: 1,
+                          borderRadius: 8,
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                        }}
+                        onPress={() => setManualUrl(url)}
+                      >
+                        <Text style={{ color: '#f8fafc', fontSize: 12, fontWeight: '700' }}>
+                          💻 {pc.name}
+                        </Text>
+                        <Text style={{ color: COLORS.textMuted, fontSize: 10 }}>{url}</Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+              </View>
+            </View>
+          ) : (
+            <TouchableOpacity
+              onPress={scanNearbyPeers}
+              disabled={isScanningPeers}
+              style={{ marginBottom: 8 }}
+            >
+              <Text style={{ color: COLORS.primaryLight, fontSize: 12, fontWeight: '700' }}>
+                {isScanningPeers ? 'Scanning Wi-Fi for PC...' : '↻ Auto-detect PC on Wi-Fi'}
+              </Text>
+            </TouchableOpacity>
+          )}
+
           <Text style={styles.label}>PC Server Address (LAN)</Text>
           <TextInput
             style={styles.input}

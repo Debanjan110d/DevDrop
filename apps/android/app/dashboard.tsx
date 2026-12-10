@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -7,18 +7,22 @@ import {
   ScrollView,
   RefreshControl,
   Alert,
-  ActivityIndicator,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useApp } from '../src/state/AppContext';
-import { updateService, type UpdateInfo } from '../src/services/updates/update.service';
+import { nativeServer } from '../src/services/nativeServer/nativeServer.service';
+import { sendDirectText } from '../src/services/network/directTransfer.service';
+import { UpdateBanner } from '../src/components/UpdateBanner';
+import { BottomNav } from '../src/components/BottomNav';
 import { COLORS } from '../src/constants';
+import { formatBytes } from '../src/utils/format';
 
 export default function DashboardScreen() {
   const router = useRouter();
   const {
     isPaired,
     credentials,
+    effectiveDeviceName,
     serverOnline,
     socketStatus,
     transfers,
@@ -32,711 +36,641 @@ export default function DashboardScreen() {
     scanNearbyPeers,
     latestDirectDrop,
     clearLatestDirectDrop,
+    checkForAppUpdate,
   } = useApp();
 
-  // In-app Update state
-  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
-  const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
-  const [updateProgress, setUpdateProgress] = useState(0);
+  const [vaultStats, setVaultStats] = useState<{ count: number; totalBytes: number }>({
+    count: 0,
+    totalBytes: 0,
+  });
+  const [sendingClipboard, setSendingClipboard] = useState(false);
+
+  const loadVaultStats = useCallback(async () => {
+    try {
+      const info = await nativeServer.listLocalFiles();
+      setVaultStats({ count: info.count, totalBytes: info.totalBytes });
+    } catch {
+      // ignore
+    }
+  }, []);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const info = await updateService.checkForUpdates(credentials?.serverUrl);
-        if (info && info.hasUpdate) {
-          setUpdateInfo(info);
-        }
-      } catch {
-        // ignore
-      }
-    })();
-  }, [credentials?.serverUrl]);
-
-  const handleDownloadUpdate = async () => {
-    if (!updateInfo?.downloadUrl) return;
-    try {
-      setIsDownloadingUpdate(true);
-      setUpdateProgress(0);
-      await updateService.downloadAndInstallUpdate(
-        updateInfo.downloadUrl,
-        ({ percentage }) => setUpdateProgress(percentage)
-      );
-    } catch (err: any) {
-      Alert.alert('Update Failed', err.message || 'Could not download or install update.');
-    } finally {
-      setIsDownloadingUpdate(false);
-    }
-  };
+    loadVaultStats();
+  }, [loadVaultStats, transfers.length]);
 
   const availableToDownload = transfers.filter(
     (t) => t.status === 'available' && t.sourceDeviceId !== credentials?.deviceId
   );
+  const completedCount = transfers.filter((t) => t.status === 'completed').length;
+
+  const handleQuickClipboardDrop = async () => {
+    setSendingClipboard(true);
+    try {
+      const clip = (await nativeServer.getClipboardText()).trim();
+      if (!clip) {
+        Alert.alert('Clipboard Empty', 'Copy some text or a link first, then tap Paste & Send.');
+        return;
+      }
+
+      if (isPaired && serverOnline && credentials?.serverUrl) {
+        const cleanUrl = credentials.serverUrl.replace(/\/+$/, '');
+        const res = await fetch(`${cleanUrl}/api/text`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${credentials.deviceToken}`,
+          },
+          body: JSON.stringify({
+            text: clip,
+            destinationDeviceId: 'pc-host',
+          }),
+        });
+        if (!res.ok) throw new Error(`Server responded with ${res.status}`);
+        Alert.alert('Sent to PC', `Pushed ${clip.length} chars from clipboard to Host PC.`);
+        refreshTransfers();
+        return;
+      }
+
+      if (nearbyPeers.length > 0) {
+        const peer = nearbyPeers[0]!;
+        await sendDirectText(peer.ip, peer.port, clip, effectiveDeviceName);
+        Alert.alert('Direct Drop Sent', `Sent clipboard text directly to ${peer.name}.`);
+        return;
+      }
+
+      Alert.alert(
+        'No Target Connected',
+        'Pair with your PC or wait for a Wi-Fi peer to appear before pushing clipboard text.'
+      );
+    } catch (err: any) {
+      Alert.alert('Clipboard Send Failed', err?.message || 'Could not push clipboard text.');
+    } finally {
+      setSendingClipboard(false);
+    }
+  };
+
+  const handleCopyIncomingText = async () => {
+    if (!latestDirectDrop?.text) return;
+    await nativeServer.copyToClipboard(latestDirectDrop.text);
+    clearLatestDirectDrop();
+    Alert.alert('Copied', 'Incoming text copied to Android clipboard.');
+  };
 
   return (
-    <ScrollView
-      style={styles.container}
-      contentContainerStyle={styles.content}
-      refreshControl={
-        <RefreshControl
-          refreshing={isLoadingTransfers || isScanningPeers}
-          onRefresh={() => {
-            refreshTransfers();
-            scanNearbyPeers();
-          }}
-        />
-      }
-    >
-      {/* Update Available Notification Banner */}
-      {updateInfo && updateInfo.hasUpdate ? (
-        <View style={styles.updateBanner}>
-          <View style={styles.updateLeft}>
-            <Text style={styles.updateTitle}>
-              🚀 New Update Available (v{updateInfo.version})
-            </Text>
-            <Text style={styles.updateSub}>
-              {isDownloadingUpdate
-                ? `Downloading update: ${updateProgress}%`
-                : 'Tap Install to update DevDrop directly on this device.'}
-            </Text>
-          </View>
-          <TouchableOpacity
-            style={[styles.updateBtn, isDownloadingUpdate && styles.updateBtnBusy]}
-            onPress={handleDownloadUpdate}
-            disabled={isDownloadingUpdate}
-          >
-            {isDownloadingUpdate ? (
-              <ActivityIndicator size="small" color="#fff" />
-            ) : (
-              <Text style={styles.updateBtnText}>Install</Text>
-            )}
-          </TouchableOpacity>
-        </View>
-      ) : null}
-
-      {/* Direct Drop Alert Banner */}
-      {latestDirectDrop ? (
-        <View style={styles.directDropBanner}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.directDropTitle}>
-              {latestDirectDrop.type === 'file' ? '📁 File Received' : '💬 Quick Text Received'}
-            </Text>
-            <Text style={styles.directDropSub} numberOfLines={1}>
-              {latestDirectDrop.type === 'file'
-                ? `"${latestDirectDrop.name}" from ${latestDirectDrop.sender}`
-                : `"${latestDirectDrop.text}" from ${latestDirectDrop.sender}`}
-            </Text>
-          </View>
-          <TouchableOpacity
-            style={styles.directDropBtn}
-            onPress={() => {
-              clearLatestDirectDrop();
-              router.push(latestDirectDrop.type === 'file' ? '/receive' : '/text');
+    <View style={styles.screen}>
+      <ScrollView
+        style={styles.container}
+        contentContainerStyle={styles.content}
+        refreshControl={
+          <RefreshControl
+            tintColor={COLORS.primaryLight}
+            refreshing={isLoadingTransfers || isScanningPeers}
+            onRefresh={() => {
+              refreshTransfers();
+              scanNearbyPeers();
+              loadVaultStats();
+              checkForAppUpdate().catch(() => {});
             }}
-          >
-            <Text style={styles.directDropBtnText}>View</Text>
-          </TouchableOpacity>
-        </View>
-      ) : null}
+          />
+        }
+      >
+        <UpdateBanner />
 
-      {/* Network & Host Status Card */}
-      <View style={styles.card}>
-        <View style={styles.cardHeader}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.cardTitle}>
-              {serverOnline ? 'Host Computer (PC)' : 'Local Wi-Fi Network'}
-            </Text>
-            <Text style={styles.cardSubtitle}>
-              {serverOnline
-                ? credentials?.serverUrl
-                : `Autonomous P2P • Direct IP: ${localIp || 'Connecting...'}:${listeningPort}`}
-            </Text>
-          </View>
-          <View
-            style={[
-              styles.statusBadge,
-              serverOnline
-                ? styles.statusOnline
-                : isServerRunning
-                ? styles.statusP2P
-                : styles.statusOffline,
-            ]}
-          >
-            <Text style={styles.statusText}>
-              {serverOnline ? 'PC Online' : isServerRunning ? 'P2P Active' : 'Offline'}
-            </Text>
-          </View>
-        </View>
-
-        <View style={styles.divider} />
-
-        <View style={styles.metaRow}>
-          <Text style={styles.metaLabel}>Device:</Text>
-          <Text style={styles.metaValue}>{credentials?.deviceName || 'Android Device'}</Text>
-        </View>
-        <View style={styles.metaRow}>
-          <Text style={styles.metaLabel}>Save Folder:</Text>
-          <Text style={[styles.metaValue, { color: '#818cf8', fontWeight: 'bold' }]}>
-            Downloads/DevDrop
-          </Text>
-        </View>
-        <View style={styles.metaRow}>
-          <Text style={styles.metaLabel}>Local Listener:</Text>
-          <Text style={styles.metaValue}>
-            {isServerRunning ? `Listening on port ${listeningPort}` : 'Starting...'}
-          </Text>
-        </View>
-      </View>
-
-      {/* Quick QR Connect Bar */}
-      <View style={styles.qrBarContainer}>
-        <TouchableOpacity
-          style={[styles.qrBarBtn, styles.qrBarScan]}
-          onPress={() => router.push('/pairing')}
-        >
-          <Text style={styles.qrBarBtnIcon}>📷</Text>
-          <Text style={styles.qrBarBtnText}>Scan QR Code</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[styles.qrBarBtn, styles.qrBarShow]}
-          onPress={() => router.push('/devices')}
-        >
-          <Text style={styles.qrBarBtnIcon}>📲</Text>
-          <Text style={styles.qrBarBtnText}>Show My QR</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Action Buttons */}
-      <View style={styles.actionsGrid}>
-        <TouchableOpacity
-          style={[styles.actionBtn, styles.actionSend]}
-          onPress={() => router.push('/send')}
-        >
-          <Text style={styles.actionIcon}>📤</Text>
-          <Text style={styles.actionBtnTitle}>Send Files</Text>
-          <Text style={styles.actionBtnSub}>PC or Nearby Phones</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[styles.actionBtn, styles.actionReceive]}
-          onPress={() => router.push('/receive')}
-        >
-          <View style={styles.receiveIconRow}>
-            <Text style={styles.actionIcon}>📥</Text>
-            {availableToDownload.length > 0 ? (
-              <View style={styles.badgeCount}>
-                <Text style={styles.badgeCountText}>{availableToDownload.length}</Text>
-              </View>
+        {latestDirectDrop ? (
+          <View style={styles.directDropBanner}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.directDropTitle}>
+                {latestDirectDrop.type === 'file' ? 'File Received Over Wi-Fi' : 'Quick Text Received'}
+              </Text>
+              <Text style={styles.directDropSub} numberOfLines={2}>
+                {latestDirectDrop.type === 'file'
+                  ? `${latestDirectDrop.name} • from ${latestDirectDrop.sender}`
+                  : `${latestDirectDrop.text} — ${latestDirectDrop.sender}`}
+              </Text>
+            </View>
+            {latestDirectDrop.type === 'text' ? (
+              <TouchableOpacity style={styles.directDropBtn} onPress={handleCopyIncomingText}>
+                <Text style={styles.directDropBtnText}>Copy</Text>
+              </TouchableOpacity>
             ) : null}
+            <TouchableOpacity
+              style={[styles.directDropBtn, { backgroundColor: '#1e293b' }]}
+              onPress={() => {
+                clearLatestDirectDrop();
+                router.push(latestDirectDrop.type === 'file' ? '/receive' : '/text');
+              }}
+            >
+              <Text style={styles.directDropBtnText}>Open</Text>
+            </TouchableOpacity>
           </View>
-          <Text style={styles.actionBtnTitle}>Received Files</Text>
-          <Text style={styles.actionBtnSub}>
-            {availableToDownload.length > 0
-              ? `${availableToDownload.length} waiting • Tap to open`
-              : 'Tap to open files'}
-          </Text>
-        </TouchableOpacity>
-      </View>
+        ) : null}
 
-      {/* Quick Links */}
-      <View style={styles.quickLinksRow}>
-        <TouchableOpacity style={styles.quickLink} onPress={() => router.push('/text')}>
-          <Text style={styles.quickLinkText}>💬 Quick Text</Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.quickLink} onPress={() => router.push('/history')}>
-          <Text style={styles.quickLinkText}>📜 History</Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.quickLink} onPress={() => router.push('/devices')}>
-          <Text style={styles.quickLinkText}>📱 Devices</Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.quickLink} onPress={() => router.push('/settings')}>
-          <Text style={styles.quickLinkText}>⚙️ Settings</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Discovered Nearby Devices on Wi-Fi */}
-      <View style={styles.sectionHeader}>
-        <Text style={styles.sectionTitle}>
-          Nearby Devices on Wi-Fi ({nearbyPeers.length})
-        </Text>
-        <TouchableOpacity onPress={scanNearbyPeers} disabled={isScanningPeers}>
-          <Text style={styles.refreshLink}>
-            {isScanningPeers ? 'Scanning...' : 'Scan Subnet'}
-          </Text>
-        </TouchableOpacity>
-      </View>
-
-      {nearbyPeers.length === 0 ? (
-        <View style={styles.emptyPeerCard}>
-          <Text style={styles.emptyPeerText}>
-            {isScanningPeers
-              ? 'Searching for other DevDrop devices on Wi-Fi...'
-              : 'No other devices detected on this Wi-Fi yet. Tap "Scan Subnet" to search.'}
-          </Text>
-        </View>
-      ) : (
-        nearbyPeers.map((peer) => (
-          <View key={peer.id} style={styles.peerCard}>
-            <View style={styles.peerIconBox}>
-              <Text style={{ fontSize: 20 }}>
-                {peer.nodeType === 'android-peer' ? '📱' : '💻'}
+        {/* Hero Status Card */}
+        <View style={styles.heroCard}>
+          <View style={styles.cardHeader}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.eyebrow}>
+                {serverOnline ? 'CONNECTED WORKSPACE' : 'AUTONOMOUS LAN P2P'}
+              </Text>
+              <Text style={styles.cardTitle}>
+                {serverOnline ? 'Host Computer Online' : effectiveDeviceName}
+              </Text>
+              <Text style={styles.cardSubtitle} numberOfLines={1}>
+                {serverOnline
+                  ? `${credentials?.serverUrl} • WebSocket ${socketStatus}`
+                  : `Direct Wi-Fi Listener • ${localIp || 'Checking IP...'}:${listeningPort}`}
               </Text>
             </View>
-            <View style={styles.peerDetails}>
-              <Text style={styles.peerName}>{peer.name}</Text>
-              <Text style={styles.peerIp}>
-                {peer.ip}:{peer.port} • {peer.nodeType === 'android-peer' ? 'Android' : 'PC'}
+            <View
+              style={[
+                styles.statusBadge,
+                serverOnline
+                  ? styles.statusOnline
+                  : isServerRunning
+                  ? styles.statusP2P
+                  : styles.statusOffline,
+              ]}
+            >
+              <View
+                style={[
+                  styles.statusDot,
+                  {
+                    backgroundColor: serverOnline
+                      ? '#34d399'
+                      : isServerRunning
+                      ? '#818cf8'
+                      : '#f87171',
+                  },
+                ]}
+              />
+              <Text style={styles.statusText}>
+                {serverOnline ? 'Online' : isServerRunning ? 'P2P Ready' : 'Offline'}
               </Text>
             </View>
-            <View style={styles.peerActions}>
-              <TouchableOpacity
-                style={styles.peerBtn}
-                onPress={() => router.push('/send')}
-              >
-                <Text style={styles.peerBtnText}>Send</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.peerBtn, { backgroundColor: '#38bdf8' }]}
-                onPress={() => router.push('/text')}
-              >
-                <Text style={styles.peerBtnText}>Text</Text>
-              </TouchableOpacity>
-            </View>
           </View>
-        ))
-      )}
 
-      {/* Active & Recent Transfers */}
-      <View style={[styles.sectionHeader, { marginTop: 24 }]}>
-        <Text style={styles.sectionTitle}>Recent Transfers</Text>
-        <TouchableOpacity onPress={refreshTransfers}>
-          <Text style={styles.refreshLink}>Refresh</Text>
-        </TouchableOpacity>
-      </View>
-
-      {transfers.length === 0 ? (
-        <View style={styles.emptyCard}>
-          <Text style={styles.emptyTitle}>No transfers yet</Text>
-          <Text style={styles.emptyText}>
-            Tap "Send Files" above to send your first file to your computer or another phone.
-          </Text>
+          <View style={styles.statsStrip}>
+            <TouchableOpacity style={styles.statBox} onPress={() => router.push('/receive')}>
+              <Text style={styles.statValue}>{availableToDownload.length}</Text>
+              <Text style={styles.statLabel}>Pending</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.statBox} onPress={() => router.push('/history')}>
+              <Text style={styles.statValue}>{completedCount}</Text>
+              <Text style={styles.statLabel}>Completed</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.statBox} onPress={() => router.push('/receive')}>
+              <Text style={styles.statValue}>{vaultStats.count}</Text>
+              <Text style={styles.statLabel}>Vault ({formatBytes(vaultStats.totalBytes)})</Text>
+            </TouchableOpacity>
+          </View>
         </View>
-      ) : (
-        transfers.slice(0, 5).map((t) => (
+
+        {/* Primary Action Grid */}
+        <View style={styles.actionsGrid}>
           <TouchableOpacity
-            key={t.id}
-            style={styles.transferItem}
-            activeOpacity={0.7}
+            style={[styles.actionBtn, styles.actionSend]}
+            onPress={() => router.push('/send')}
+          >
+            <Text style={styles.actionIcon}>↑</Text>
+            <Text style={styles.actionBtnTitle}>Send Files</Text>
+            <Text style={styles.actionBtnSub}>Batch files & media</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.actionBtn, styles.actionReceive]}
             onPress={() => router.push('/receive')}
           >
-            <View style={styles.transferIconBox}>
-              <Text style={{ fontSize: 18 }}>
-                {t.direction === 'pc-to-mobile' ? '📥' : '📤'}
+            <View style={styles.receiveTopRow}>
+              <Text style={[styles.actionIcon, { color: '#34d399', backgroundColor: 'rgba(16,185,129,0.16)' }]}>
+                ↓
               </Text>
+              {availableToDownload.length > 0 ? (
+                <View style={styles.badgeCount}>
+                  <Text style={styles.badgeCountText}>{availableToDownload.length}</Text>
+                </View>
+              ) : null}
             </View>
-            <View style={styles.transferDetails}>
-              <Text style={styles.transferName} numberOfLines={1}>
-                {t.fileName}
-              </Text>
-              <Text style={styles.transferMeta}>
-                {(t.fileSize / 1024 / 1024).toFixed(2)} MB • {t.status}
-              </Text>
-            </View>
-            <View style={styles.transferStatusBox}>
-              <Text
-                style={[
-                  styles.transferStatusText,
-                  t.status === 'completed'
-                    ? styles.statusCompleted
-                    : styles.statusPending,
-                ]}
-              >
-                {t.status === 'completed' ? 'Open' : t.status}
-              </Text>
-            </View>
+            <Text style={styles.actionBtnTitle}>Files & Vault</Text>
+            <Text style={styles.actionBtnSub}>
+              {availableToDownload.length > 0
+                ? `${availableToDownload.length} ready to download`
+                : 'Downloads/DevDrop'}
+            </Text>
           </TouchableOpacity>
-        ))
-      )}
-    </ScrollView>
+        </View>
+
+        {/* Instant 1-Tap Clipboard Drop */}
+        <TouchableOpacity
+          style={styles.clipboardDropBtn}
+          onPress={handleQuickClipboardDrop}
+          disabled={sendingClipboard}
+        >
+          <View style={{ flex: 1 }}>
+            <Text style={styles.clipboardDropTitle}>
+              {sendingClipboard ? 'Pushing Clipboard...' : 'Paste & Send Clipboard Now'}
+            </Text>
+            <Text style={styles.clipboardDropSub}>
+              Instantly push whatever text or link you just copied to PC or nearby peer
+            </Text>
+          </View>
+          <Text style={styles.clipboardArrow}>➔</Text>
+        </TouchableOpacity>
+
+        {/* Pairing & Tools Strip */}
+        <View style={styles.qrBarContainer}>
+          <TouchableOpacity style={styles.qrBarBtn} onPress={() => router.push('/pairing')}>
+            <Text style={styles.qrBarBtnText}>Scan QR to Pair</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.qrBarBtn} onPress={() => router.push('/devices')}>
+            <Text style={styles.qrBarBtnText}>Network & My QR</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.qrBarBtn} onPress={() => router.push('/history')}>
+            <Text style={styles.qrBarBtnText}>History</Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* Nearby Devices on Wi-Fi */}
+        <View style={styles.sectionHeader}>
+          <Text style={styles.sectionTitle}>Nearby Wi-Fi Devices ({nearbyPeers.length})</Text>
+          <TouchableOpacity onPress={scanNearbyPeers} disabled={isScanningPeers}>
+            <Text style={styles.refreshLink}>
+              {isScanningPeers ? 'Scanning...' : 'Scan Wi-Fi'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+
+        {nearbyPeers.length === 0 ? (
+          <View style={styles.emptyPeerCard}>
+            <Text style={styles.emptyPeerTitle}>
+              {isScanningPeers ? 'Scanning local subnet...' : 'No nearby nodes detected yet'}
+            </Text>
+            <Text style={styles.emptyPeerText}>
+              Keep DevDrop open on your Windows PC or another phone on the same Wi-Fi, then pull down or tap Scan Wi-Fi.
+            </Text>
+          </View>
+        ) : (
+          nearbyPeers.map((peer) => {
+            const targetKey = `peer:${peer.ip}:${peer.port}`;
+            return (
+              <View key={peer.id} style={styles.peerCard}>
+                <View style={styles.peerIconBox}>
+                  <Text style={styles.peerIconText}>
+                    {peer.nodeType === 'android-peer' ? '📱' : '💻'}
+                  </Text>
+                </View>
+                <View style={styles.peerDetails}>
+                  <Text style={styles.peerName} numberOfLines={1}>
+                    {peer.name}
+                  </Text>
+                  <Text style={styles.peerIp}>
+                    {peer.ip}:{peer.port} • {peer.nodeType === 'android-peer' ? 'Android Peer' : 'PC Host'}
+                  </Text>
+                </View>
+                <View style={styles.peerActions}>
+                  <TouchableOpacity
+                    style={styles.peerBtn}
+                    onPress={() => router.push({ pathname: '/send', params: { target: targetKey } })}
+                  >
+                    <Text style={styles.peerBtnText}>File</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[styles.peerBtn, styles.peerBtnAlt]}
+                    onPress={() => router.push({ pathname: '/text', params: { target: targetKey } })}
+                  >
+                    <Text style={[styles.peerBtnText, { color: '#0f172a' }]}>Text</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            );
+          })
+        )}
+      </ScrollView>
+
+      <BottomNav />
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
+  screen: {
     flex: 1,
     backgroundColor: COLORS.background,
   },
+  container: {
+    flex: 1,
+  },
   content: {
     padding: 16,
-    paddingBottom: 40,
-  },
-  updateBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(99, 102, 241, 0.2)',
-    borderColor: '#6366f1',
-    borderWidth: 1.5,
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 16,
-  },
-  updateLeft: {
-    flex: 1,
-    marginRight: 10,
-  },
-  updateTitle: {
-    fontSize: 13,
-    fontWeight: 'bold',
-    color: '#ffffff',
-    marginBottom: 2,
-  },
-  updateSub: {
-    fontSize: 11,
-    color: '#c7d2fe',
-    lineHeight: 15,
-  },
-  updateBtn: {
-    backgroundColor: '#6366f1',
-    paddingHorizontal: 14,
-    paddingVertical: 8,
-    borderRadius: 8,
-  },
-  updateBtnBusy: {
-    backgroundColor: '#4338ca',
-  },
-  updateBtnText: {
-    color: '#ffffff',
-    fontWeight: 'bold',
-    fontSize: 12,
+    paddingBottom: 28,
   },
   directDropBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: 'rgba(16, 185, 129, 0.15)',
-    borderColor: '#10b981',
+    gap: 8,
+    backgroundColor: 'rgba(56, 189, 248, 0.14)',
+    borderColor: 'rgba(56, 189, 248, 0.45)',
     borderWidth: 1,
-    borderRadius: 10,
+    borderRadius: 12,
     padding: 12,
-    marginBottom: 16,
+    marginBottom: 14,
   },
   directDropTitle: {
-    fontSize: 13,
-    fontWeight: 'bold',
-    color: '#34d399',
+    color: '#38bdf8',
+    fontSize: 12,
+    fontWeight: '700',
   },
   directDropSub: {
-    fontSize: 11,
     color: '#e2e8f0',
+    fontSize: 12,
     marginTop: 2,
   },
   directDropBtn: {
-    backgroundColor: '#10b981',
+    backgroundColor: '#0284c7',
+    paddingVertical: 7,
     paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 6,
-    marginLeft: 8,
+    borderRadius: 8,
   },
   directDropBtnText: {
-    color: '#ffffff',
-    fontWeight: 'bold',
-    fontSize: 11,
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '700',
   },
-  card: {
+  heroCard: {
     backgroundColor: COLORS.card,
-    borderRadius: 12,
+    borderRadius: 16,
     padding: 16,
     borderWidth: 1,
     borderColor: COLORS.cardBorder,
-    marginBottom: 16,
+    marginBottom: 14,
   },
   cardHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'flex-start',
+    gap: 10,
+  },
+  eyebrow: {
+    color: COLORS.primaryLight,
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1,
+    marginBottom: 4,
   },
   cardTitle: {
-    fontSize: 16,
-    fontWeight: 'bold',
     color: COLORS.text,
+    fontSize: 18,
+    fontWeight: '800',
   },
   cardSubtitle: {
-    fontSize: 12,
     color: COLORS.textMuted,
-    marginTop: 2,
+    fontSize: 12,
+    marginTop: 3,
   },
   statusBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-  statusOnline: {
-    backgroundColor: 'rgba(16, 185, 129, 0.2)',
-  },
-  statusP2P: {
-    backgroundColor: 'rgba(56, 189, 248, 0.2)',
-  },
-  statusOffline: {
-    backgroundColor: 'rgba(239, 68, 68, 0.2)',
-  },
-  statusText: {
-    fontSize: 11,
-    fontWeight: 'bold',
-    color: COLORS.text,
-  },
-  divider: {
-    height: 1,
-    backgroundColor: COLORS.cardBorder,
-    marginVertical: 12,
-  },
-  metaRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 6,
-  },
-  metaLabel: {
-    fontSize: 12,
-    color: COLORS.textMuted,
-  },
-  metaValue: {
-    fontSize: 12,
-    color: COLORS.text,
-    fontWeight: '500',
-  },
-  qrBarContainer: {
-    flexDirection: 'row',
-    gap: 10,
-    marginBottom: 16,
-  },
-  qrBarBtn: {
-    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 9999,
+  },
+  statusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+  },
+  statusOnline: {
+    backgroundColor: 'rgba(16, 185, 129, 0.16)',
+  },
+  statusP2P: {
+    backgroundColor: 'rgba(99, 102, 241, 0.16)',
+  },
+  statusOffline: {
+    backgroundColor: 'rgba(239, 68, 68, 0.16)',
+  },
+  statusText: {
+    color: COLORS.text,
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  statsStrip: {
+    flexDirection: 'row',
     gap: 8,
-    paddingVertical: 11,
-    paddingHorizontal: 12,
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#1e293b',
+  },
+  statBox: {
+    flex: 1,
+    backgroundColor: '#0c1220',
     borderRadius: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 8,
+    alignItems: 'center',
     borderWidth: 1,
+    borderColor: '#1e293b',
   },
-  qrBarScan: {
-    backgroundColor: 'rgba(2, 132, 199, 0.15)',
-    borderColor: '#0284c7',
-  },
-  qrBarShow: {
-    backgroundColor: 'rgba(99, 102, 241, 0.15)',
-    borderColor: '#6366f1',
-  },
-  qrBarBtnIcon: {
+  statValue: {
+    color: COLORS.text,
     fontSize: 16,
+    fontWeight: '800',
   },
-  qrBarBtnText: {
-    fontSize: 12,
-    fontWeight: 'bold',
-    color: '#ffffff',
+  statLabel: {
+    color: COLORS.textMuted,
+    fontSize: 10,
+    fontWeight: '600',
+    marginTop: 2,
   },
   actionsGrid: {
     flexDirection: 'row',
     gap: 12,
-    marginBottom: 16,
+    marginBottom: 12,
   },
   actionBtn: {
     flex: 1,
-    borderRadius: 12,
-    padding: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  actionSend: {
-    backgroundColor: '#4f46e5',
-  },
-  actionReceive: {
-    backgroundColor: '#059669',
-  },
-  actionIcon: {
-    fontSize: 28,
-    marginBottom: 6,
-  },
-  actionBtnTitle: {
-    fontSize: 15,
-    fontWeight: 'bold',
-    color: '#ffffff',
-  },
-  actionBtnSub: {
-    fontSize: 11,
-    color: 'rgba(255, 255, 255, 0.8)',
-    marginTop: 2,
-  },
-  receiveIconRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  badgeCount: {
-    backgroundColor: '#ef4444',
-    borderRadius: 10,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    marginLeft: 6,
-    marginBottom: 6,
-  },
-  badgeCountText: {
-    color: '#ffffff',
-    fontSize: 10,
-    fontWeight: 'bold',
-  },
-  quickLinksRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 20,
-    gap: 8,
-  },
-  quickLink: {
-    flex: 1,
     backgroundColor: COLORS.card,
-    borderRadius: 8,
-    paddingVertical: 10,
-    alignItems: 'center',
+    borderRadius: 14,
+    padding: 16,
     borderWidth: 1,
     borderColor: COLORS.cardBorder,
   },
-  quickLinkText: {
-    fontSize: 11,
-    fontWeight: '600',
+  actionSend: {
+    borderColor: 'rgba(99, 102, 241, 0.35)',
+  },
+  actionReceive: {
+    borderColor: 'rgba(16, 185, 129, 0.35)',
+  },
+  receiveTopRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  actionIcon: {
+    width: 34,
+    height: 34,
+    lineHeight: 34,
+    textAlign: 'center',
+    borderRadius: 10,
+    backgroundColor: 'rgba(99, 102, 241, 0.16)',
+    color: COLORS.primaryLight,
+    fontSize: 18,
+    fontWeight: '800',
+    marginBottom: 10,
+    overflow: 'hidden',
+  },
+  actionBtnTitle: {
     color: COLORS.text,
+    fontSize: 15,
+    fontWeight: '700',
+  },
+  actionBtnSub: {
+    color: COLORS.textMuted,
+    fontSize: 12,
+    marginTop: 3,
+  },
+  badgeCount: {
+    backgroundColor: COLORS.success,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 9999,
+    marginBottom: 10,
+  },
+  badgeCountText: {
+    color: '#fff',
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  clipboardDropBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#161f33',
+    borderColor: 'rgba(129, 140, 248, 0.35)',
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: 14,
+    marginBottom: 12,
+    gap: 12,
+  },
+  clipboardDropTitle: {
+    color: COLORS.text,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  clipboardDropSub: {
+    color: COLORS.textMuted,
+    fontSize: 11,
+    marginTop: 2,
+  },
+  clipboardArrow: {
+    color: COLORS.primaryLight,
+    fontSize: 18,
+    fontWeight: '700',
+  },
+  qrBarContainer: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 20,
+  },
+  qrBarBtn: {
+    flex: 1,
+    backgroundColor: COLORS.card,
+    borderColor: COLORS.cardBorder,
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  qrBarBtnText: {
+    color: COLORS.textSecondary,
+    fontSize: 12,
+    fontWeight: '600',
   },
   sectionHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 10,
-    paddingHorizontal: 4,
   },
   sectionTitle: {
-    fontSize: 14,
-    fontWeight: 'bold',
     color: COLORS.text,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
+    fontSize: 15,
+    fontWeight: '700',
   },
   refreshLink: {
+    color: COLORS.primaryLight,
     fontSize: 12,
-    color: COLORS.primary,
-    fontWeight: '600',
+    fontWeight: '700',
   },
   emptyPeerCard: {
     backgroundColor: COLORS.card,
-    borderRadius: 10,
-    padding: 16,
+    borderRadius: 12,
+    padding: 18,
     borderWidth: 1,
     borderColor: COLORS.cardBorder,
-    alignItems: 'center',
+  },
+  emptyPeerTitle: {
+    color: COLORS.textSecondary,
+    fontSize: 13,
+    fontWeight: '700',
+    marginBottom: 4,
   },
   emptyPeerText: {
-    fontSize: 12,
     color: COLORS.textMuted,
-    textAlign: 'center',
+    fontSize: 12,
+    lineHeight: 18,
   },
   peerCard: {
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: COLORS.card,
-    borderRadius: 10,
+    borderRadius: 12,
     padding: 12,
-    marginBottom: 8,
     borderWidth: 1,
     borderColor: COLORS.cardBorder,
+    marginBottom: 10,
+    gap: 10,
   },
   peerIconBox: {
-    marginRight: 10,
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: '#1e293b',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  peerIconText: {
+    fontSize: 20,
   },
   peerDetails: {
     flex: 1,
   },
   peerName: {
-    fontSize: 13,
-    fontWeight: 'bold',
     color: COLORS.text,
+    fontSize: 14,
+    fontWeight: '700',
   },
   peerIp: {
-    fontSize: 11,
     color: COLORS.textMuted,
-    marginTop: 1,
+    fontSize: 11,
+    marginTop: 2,
   },
   peerActions: {
     flexDirection: 'row',
     gap: 6,
   },
   peerBtn: {
-    backgroundColor: '#6366f1',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 6,
+    backgroundColor: COLORS.primary,
+    paddingVertical: 7,
+    paddingHorizontal: 11,
+    borderRadius: 8,
+  },
+  peerBtnAlt: {
+    backgroundColor: '#38bdf8',
   },
   peerBtnText: {
-    fontSize: 11,
-    color: '#ffffff',
-    fontWeight: 'bold',
-  },
-  emptyCard: {
-    backgroundColor: COLORS.card,
-    borderRadius: 10,
-    padding: 24,
-    alignItems: 'center',
-    borderWidth: 1,
-    borderColor: COLORS.cardBorder,
-  },
-  emptyTitle: {
-    fontSize: 14,
-    fontWeight: 'bold',
-    color: COLORS.text,
-    marginBottom: 4,
-  },
-  emptyText: {
+    color: '#fff',
     fontSize: 12,
-    color: COLORS.textMuted,
-    textAlign: 'center',
-  },
-  transferItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: COLORS.card,
-    borderRadius: 10,
-    padding: 12,
-    marginBottom: 8,
-    borderWidth: 1,
-    borderColor: COLORS.cardBorder,
-  },
-  transferIconBox: {
-    marginRight: 10,
-  },
-  transferDetails: {
-    flex: 1,
-  },
-  transferName: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: COLORS.text,
-  },
-  transferMeta: {
-    fontSize: 11,
-    color: COLORS.textMuted,
-    marginTop: 2,
-  },
-  transferStatusBox: {
-    marginLeft: 8,
-  },
-  transferStatusText: {
-    fontSize: 11,
-    fontWeight: 'bold',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 6,
-  },
-  statusCompleted: {
-    backgroundColor: 'rgba(16, 185, 129, 0.2)',
-    color: '#34d399',
-  },
-  statusPending: {
-    backgroundColor: 'rgba(234, 179, 8, 0.2)',
-    color: '#facc15',
+    fontWeight: '700',
   },
 });

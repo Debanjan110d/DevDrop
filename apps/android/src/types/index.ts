@@ -17,6 +17,29 @@ export interface PairingQRData {
   pairingToken: string;
 }
 
+export interface AppPreferences {
+  autoCheckUpdates: boolean;
+  autoDownloadUpdates: boolean;
+  lastUpdateCheckAt: number | null;
+  skippedVersion: string | null;
+  customDeviceName: string | null;
+}
+
+export interface LocalVaultFile {
+  name: string;
+  path: string;
+  size: number;
+  modifiedAt: number;
+  mimeType: string;
+}
+
+export interface LocalVaultInfo {
+  directory: string;
+  count: number;
+  totalBytes: number;
+  files: LocalVaultFile[];
+}
+
 export interface LocalTransferItem {
   id: string;
   fileName: string;
@@ -30,4 +53,3 @@ export interface LocalTransferItem {
   createdAt: number;
   completedAt?: number;
 }
-

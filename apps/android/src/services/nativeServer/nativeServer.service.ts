@@ -1,4 +1,6 @@
 import { NativeModules, NativeEventEmitter, Platform } from 'react-native';
+import { FALLBACK_APP_VERSION, FALLBACK_VERSION_CODE } from '../../constants';
+import type { LocalVaultInfo } from '../../types';
 
 const { DevDropServerModule } = NativeModules;
 
@@ -20,6 +22,12 @@ export interface DirectProgressEvent {
   bytesRead: number;
   totalBytes: number;
   percentage: number;
+}
+
+export interface AppVersionInfo {
+  versionName: string;
+  versionCode: number;
+  packageName: string;
 }
 
 class NativeServerService {
@@ -50,6 +58,11 @@ class NativeServerService {
     return await DevDropServerModule.stopServer();
   }
 
+  async updateDeviceName(deviceName: string): Promise<boolean> {
+    if (!this.isAvailable || !DevDropServerModule?.updateDeviceName) return false;
+    return await DevDropServerModule.updateDeviceName(deviceName);
+  }
+
   async getStatus(): Promise<{ isRunning: boolean; port: number }> {
     if (!this.isAvailable || !DevDropServerModule) {
       return { isRunning: false, port: 0 };
@@ -57,9 +70,69 @@ class NativeServerService {
     return await DevDropServerModule.getStatus();
   }
 
+  async getAppVersionInfo(): Promise<AppVersionInfo> {
+    if (!this.isAvailable || !DevDropServerModule?.getAppVersionInfo) {
+      return {
+        versionName: FALLBACK_APP_VERSION,
+        versionCode: FALLBACK_VERSION_CODE,
+        packageName: 'com.devdrop.android',
+      };
+    }
+    try {
+      return await DevDropServerModule.getAppVersionInfo();
+    } catch {
+      return {
+        versionName: FALLBACK_APP_VERSION,
+        versionCode: FALLBACK_VERSION_CODE,
+        packageName: 'com.devdrop.android',
+      };
+    }
+  }
+
+  async canRequestPackageInstalls(): Promise<boolean> {
+    if (!this.isAvailable || !DevDropServerModule?.canRequestPackageInstalls) return true;
+    try {
+      return await DevDropServerModule.canRequestPackageInstalls();
+    } catch {
+      return false;
+    }
+  }
+
+  async openInstallPermissionSettings(): Promise<boolean> {
+    if (!this.isAvailable || !DevDropServerModule?.openInstallPermissionSettings) return false;
+    return await DevDropServerModule.openInstallPermissionSettings();
+  }
+
   async installApk(apkPath: string): Promise<boolean> {
     if (!this.isAvailable || !DevDropServerModule) return false;
     return await DevDropServerModule.installApk(apkPath);
+  }
+
+  async copyToClipboard(text: string): Promise<boolean> {
+    if (!this.isAvailable || !DevDropServerModule?.copyToClipboard) return false;
+    return await DevDropServerModule.copyToClipboard(text);
+  }
+
+  async getClipboardText(): Promise<string> {
+    if (!this.isAvailable || !DevDropServerModule?.getClipboardText) return '';
+    return await DevDropServerModule.getClipboardText();
+  }
+
+  async listLocalFiles(): Promise<LocalVaultInfo> {
+    if (!this.isAvailable || !DevDropServerModule?.listLocalFiles) {
+      return { directory: 'Downloads/DevDrop', count: 0, totalBytes: 0, files: [] };
+    }
+    return await DevDropServerModule.listLocalFiles();
+  }
+
+  async openLocalFile(filePath: string, mimeType?: string): Promise<boolean> {
+    if (!this.isAvailable || !DevDropServerModule?.openLocalFile) return false;
+    return await DevDropServerModule.openLocalFile(filePath, mimeType || null);
+  }
+
+  async deleteLocalFile(filePath: string): Promise<boolean> {
+    if (!this.isAvailable || !DevDropServerModule?.deleteLocalFile) return false;
+    return await DevDropServerModule.deleteLocalFile(filePath);
   }
 
   onFileReceived(callback: (event: DirectFileEvent) => void) {
